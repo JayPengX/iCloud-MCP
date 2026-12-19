@@ -11,9 +11,8 @@ export const SCOPE = 'mail.read';
 const ACCESS_TTL = 60 * 60;
 const REFRESH_TTL = 30 * 24 * 60 * 60;
 const CODE_TTL = 5 * 60;
-export const MIN_PASSWORD = 12;
-const FAILS_PER_IP_HOUR = 10;
-const FAILS_ALL_HOUR = 50;
+export const MIN_PASSWORD = 16;
+const FAILS_PER_NETWORK_HOUR = 10;
 
 export const CLAUDE_CALLBACKS = ['https://claude.ai/api/mcp/auth_callback', 'https://claude.com/api/mcp/auth_callback'];
 
@@ -163,20 +162,27 @@ function hourBucket() {
   return Math.floor(Date.now() / 3600000);
 }
 
-async function failCounts(env, ip) {
-  if (!env.STATE) return { ip: 0, all: 0 };
-  const h = hourBucket();
-  const [a, b] = await Promise.all([env.STATE.get(`fail:ip:${ip}:${h}`), env.STATE.get(`fail:all:${h}`)]);
-  return { ip: Number(a || 0), all: Number(b || 0) };
+// Wrong tries are counted per network: one IPv4 address, or one IPv6 /64 (which a
+// single person can hold billions of addresses in). There is no shared limit, so a
+// stranger guessing from elsewhere can never lock the owner out.
+export function networkOf(ip) {
+  const s = String(ip || 'unknown').trim().toLowerCase();
+  if (!s.includes(':')) return s;
+  const [head, tail = ''] = s.split('::');
+  const a = head ? head.split(':') : [];
+  const b = tail ? tail.split(':') : [];
+  const full = s.includes('::') ? [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill('0'), ...b] : a;
+  return full.slice(0, 4).map((x) => (x || '0').replace(/^0+(?=.)/, '')).join(':') + '::/64';
 }
 
-async function noteFailure(env, ip, counts) {
+async function failCount(env, net) {
+  if (!env.STATE) return 0;
+  return Number((await env.STATE.get(`fail:${net}:${hourBucket()}`)) || 0);
+}
+
+async function noteFailure(env, net, count) {
   if (!env.STATE) return;
-  const h = hourBucket();
-  await Promise.all([
-    env.STATE.put(`fail:ip:${ip}:${h}`, String(counts.ip + 1), { expirationTtl: 7200 }),
-    env.STATE.put(`fail:all:${h}`, String(counts.all + 1), { expirationTtl: 7200 }),
-  ]);
+  await env.STATE.put(`fail:${net}:${hourBucket()}`, String(count + 1), { expirationTtl: 7200 });
 }
 
 async function readAuthParams(env, params) {
@@ -224,15 +230,15 @@ export async function authorize(request, env) {
 
   if (params.get('decision') === 'deny') return backToApp(req, { error: 'access_denied' });
 
-  const ip = request.headers.get('cf-connecting-ip') || 'unknown';
-  const counts = await failCounts(env, ip);
-  if (counts.ip >= FAILS_PER_IP_HOUR || counts.all >= FAILS_ALL_HOUR) {
-    return approvePage({ req, clientName: client.n, returnHost, host: url.host, error: 'Too many wrong passphrases. Try again in an hour.', status: 429 });
+  const net = networkOf(request.headers.get('cf-connecting-ip'));
+  const count = await failCount(env, net);
+  if (count >= FAILS_PER_NETWORK_HOUR) {
+    return approvePage({ req, clientName: client.n, returnHost, host: url.host, error: 'Too many wrong passphrases from this network. Try again in an hour.', status: 429 });
   }
   const given = String(params.get('passphrase') || '');
   const ok = sameBytes(await sha256(given), await sha256(env.OWNER_PASSWORD));
   if (!ok) {
-    await noteFailure(env, ip, counts);
+    await noteFailure(env, net, count);
     return approvePage({ req, clientName: client.n, returnHost, host: url.host, error: 'That passphrase is not right.', status: 401 });
   }
   const code = await seal(env, {

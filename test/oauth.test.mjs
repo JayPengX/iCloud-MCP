@@ -176,3 +176,23 @@ test('needs KV or a long TOKEN_SECRET', async () => {
   const reg = await call(ok, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [CB] }) });
   assert.equal(reg.status, 201);
 });
+
+test('networks: IPv6 /64 counts as one, and other networks are never locked out', async () => {
+  const { networkOf } = await import('../src/oauth.js');
+  assert.equal(networkOf('203.0.113.7'), '203.0.113.7');
+  assert.equal(networkOf('2001:db8:1:2:aaaa::1'), '2001:db8:1:2::/64');
+  assert.equal(networkOf('2001:db8:1:2:ffff:ffff:ffff:ffff'), '2001:db8:1:2::/64');
+  assert.equal(networkOf('2001:db8::1'), '2001:db8:0:0::/64');
+
+  const env = base();
+  const at = (ip) => ({ ...form({}), headers: { 'content-type': 'application/x-www-form-urlencoded', 'cf-connecting-ip': ip } });
+  const reg = await (await call(env, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [CB] }) })).json();
+  const q = { response_type: 'code', client_id: reg.client_id, redirect_uri: CB, code_challenge: b64url(await sha256('v'.repeat(50))), code_challenge_method: 'S256', state: 's' };
+  const tryFrom = (ip, passphrase) => call(env, '/authorize', { ...at(ip), body: new URLSearchParams({ ...q, passphrase, decision: 'allow' }).toString() });
+  // An attacker hopping across one IPv6 /64 is still one network.
+  for (let i = 0; i < 10; i++) assert.equal((await tryFrom(`2001:db8:1:2::${i + 1}`, 'nope')).status, 401);
+  assert.equal((await tryFrom('2001:db8:1:2::99', env.OWNER_PASSWORD)).status, 429);
+  // Many other networks failing does not stop the owner on theirs.
+  for (let n = 0; n < 60; n++) await tryFrom(`198.51.100.${n}`, 'nope');
+  assert.equal((await tryFrom('203.0.113.7', env.OWNER_PASSWORD)).status, 302);
+});

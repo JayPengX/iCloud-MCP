@@ -23,7 +23,7 @@ It is **read-only**. It never sends, deletes, moves or marks mail as read.
 - **Cutting access is one step.** Change the `OWNER_PASSWORD` secret and every connected app is signed out at once. Or revoke the app-specific password at Apple.
 - **Nothing is stored.** Each request opens a fresh connection to iCloud, reads what was asked and closes it. The only things kept (in Cloudflare KV) are a random signing secret, counters of wrong passphrases and used one-time sign-in codes.
 - **Tokens can't be used to guess your passphrase.** Every token is signed with your passphrase mixed with that random secret, so someone holding a token (or the public code) can't test passphrase guesses offline.
-- **Wrong passphrases are limited** to 10 per hour per IP address and 50 per hour overall.
+- **Wrong passphrases are limited** to 10 per hour per network (one IPv4 address, or one IPv6 /64 block). There is no shared limit, so someone guessing from elsewhere can't lock you out.
 - **Sign-ins only return to known apps**: Claude (`claude.ai`, `claude.com`) and apps on your own computer (`localhost`). You can allow others with `ALLOWED_REDIRECT_URIS`.
 
 ## Set it up (about 10 minutes)
@@ -63,7 +63,7 @@ routes = [{ pattern = "icloud.example.com", custom_domain = true }]
 
 | Secret | What to put in it |
 | --- | --- |
-| `OWNER_PASSWORD` | A long passphrase that only you know (at least 12 characters; a few random words works well). You type it when you connect an app. |
+| `OWNER_PASSWORD` | A long passphrase that only you know (at least 16 characters; four or more random words works well). You type it when you connect an app. |
 | `ICLOUD_USERNAME` | Your iCloud Mail address, like `you@icloud.com` |
 | `ICLOUD_APP_PASSWORD` | The app-specific password from step 1 |
 
@@ -139,7 +139,7 @@ MIT
 
 1. 到 [account.apple.com](https://account.apple.com) › 登入與安全性 › App 專用密碼，建立一組（例如命名為 `Cloudflare MCP`）並複製下來。
 2. 按上方的 **Deploy to Cloudflare**，或用指令 `npx wrangler deploy` 部署。
-3. 設定三個密鑰：`OWNER_PASSWORD`（只有你知道的通行密語，至少 12 個字元）、`ICLOUD_USERNAME`（你的 iCloud 郵件地址）、`ICLOUD_APP_PASSWORD`（第 1 步的 App 專用密碼）。可以用 `npx wrangler secret put 名稱`，或在 Cloudflare 後台 Workers & Pages › 你的 Worker › Settings › Variables and Secrets 新增，類型選 Secret。
+3. 設定三個密鑰：`OWNER_PASSWORD`（只有你知道的通行密語，至少 16 個字元，建議用四個以上隨機英文單字）、`ICLOUD_USERNAME`（你的 iCloud 郵件地址）、`ICLOUD_APP_PASSWORD`（第 1 步的 App 專用密碼）。可以用 `npx wrangler secret put 名稱`，或在 Cloudflare 後台 Workers & Pages › 你的 Worker › Settings › Variables and Secrets 新增，類型選 Secret。
 4. 在 Claude 的 自訂（Customize）› 連接器 › 新增自訂連接器，貼上 `https://你的網址/mcp`，按連接後輸入通行密語並按 Allow。
 
 **想中斷存取：** 改掉 `OWNER_PASSWORD`，所有已連接的 App 會立刻被登出；或到 Apple 帳號撤銷那組 App 專用密碼。
