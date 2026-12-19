@@ -10,6 +10,10 @@ workers_dev = true
 [[kv_namespaces]]
 binding = "STATE"
 
+# Runs before every `wrangler deploy` and `wrangler dev`: stops if a secret was put in [vars].
+[build]
+command = "node scripts/check-config.mjs"
+
 [observability]
 enabled = true
 

@@ -75,6 +75,8 @@ npx wrangler secret put ICLOUD_APP_PASSWORD
 
 Or in the Cloudflare dashboard: **Workers & Pages** › your Worker › **Settings** › **Variables and Secrets** › **Add**, choose type **Secret** for each one, then **Deploy**.
 
+Always choose type **Secret**, never a plain-text variable: a plain-text variable shows its value in the dashboard to anyone who opens it. A Worker can't tell the two apart while it runs, so this project checks before each deploy instead: `wrangler deploy` stops if either name appears under `[vars]` in `wrangler.toml`. A value typed into the dashboard as plain text can't be caught that way, so pick Secret there.
+
 Open your server's address in a browser. Every line of the setup checklist should show ✓.
 
 ### 4. Connect it to Claude
@@ -106,6 +108,8 @@ Other MCP apps work the same way: give them the `/mcp` address and sign in the s
 - `src/imap.js`: a small IMAP client over Cloudflare's TCP sockets (`cloudflare:sockets`). It opens folders read-only (`EXAMINE`) and uses `BODY.PEEK`, so reading never marks mail as read.
 - `src/mime.js`: reads the message text, HTML and attachment names, including Chinese and other non-English mail (UTF-8, Big5 and other character sets).
 
+- `scripts/check-config.mjs`: runs before every `wrangler deploy` and `wrangler dev` (and in the tests) and stops if a secret was written into `wrangler.toml` as a plain-text variable.
+
 No npm packages are used at run time.
 
 ```sh
@@ -136,7 +140,7 @@ MIT
 
 1. 到 [account.apple.com](https://account.apple.com) › 登入與安全性 › App 專用密碼，建立一組（例如命名為 `Cloudflare MCP`）並複製下來。
 2. 按上方的 **Deploy to Cloudflare**，或用指令 `npx wrangler deploy` 部署。
-3. 設定兩個密鑰：`ICLOUD_USERNAME`（你的 iCloud 郵件地址）、`ICLOUD_APP_PASSWORD`（第 1 步的 App 專用密碼）。可以用 `npx wrangler secret put 名稱`，或在 Cloudflare 後台 Workers & Pages › 你的 Worker › Settings › Variables and Secrets 新增，類型選 Secret。
+3. 設定兩個密鑰：`ICLOUD_USERNAME`（你的 iCloud 郵件地址）、`ICLOUD_APP_PASSWORD`（第 1 步的 App 專用密碼）。類型一定要選 Secret，不要用一般文字變數（Plaintext），一般變數的值會直接顯示在後台。可以用 `npx wrangler secret put 名稱`，或在 Cloudflare 後台 Workers & Pages › 你的 Worker › Settings › Variables and Secrets 新增，類型選 Secret。
 4. 在 Claude 的 自訂（Customize）› 連接器 › 新增自訂連接器，貼上 `https://你的網址/mcp`，按連接後輸入同一組 iCloud 郵件地址和 App 專用密碼，再按 Allow。
 
 **想中斷存取：** 到 Apple 帳號撤銷那組 App 專用密碼，所有已連接的 App 都會失去存取。
