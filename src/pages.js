@@ -35,9 +35,9 @@ export function approvePage({ req, clientName, returnHost, host, error, status =
     .map(([k, v]) => `<input type="hidden" name="${e(k)}" value="${e(v)}">`)
     .join('');
   return page(
-    'Allow access to your mail?',
-    `<h1>Allow access to your iCloud Mail?</h1>
-<p><span class="who">${e(clientName)}</span> wants to read the mail on <span class="who">${e(host)}</span>.</p>
+    'Allow access to your iCloud?',
+    `<h1>Allow access to your iCloud?</h1>
+<p><span class="who">${e(clientName)}</span> wants to use the mail, calendars, reminders and contacts on <span class="who">${e(host)}</span>.</p>
 <p>After you allow it, you go back to <code>${e(returnHost)}</code>. The app chose its own name, so allow it only if you started this and you know that address.</p>
 ${error ? `<p class="err">${e(error)}</p>` : ''}
 <form method="post" action="/authorize">${hidden}
@@ -55,9 +55,9 @@ ${error ? `<p class="err">${e(error)}</p>` : ''}
 export function homePage({ origin, checks, version }) {
   const items = checks.map(([label, ok]) => `<li><span class="${ok ? 'ok' : 'miss'}">${ok ? '✓' : '✗'}</span> ${e(label)}</li>`).join('');
   return page(
-    'iCloud Mail MCP',
-    `<h1>iCloud Mail MCP</h1>
-<p>A private MCP server that lets its owner's AI assistant read their iCloud Mail.</p>
+    'iCloud MCP',
+    `<h1>iCloud MCP</h1>
+<p>A private MCP server that lets its owner's AI assistant use their iCloud Mail, Calendars, Reminders and Contacts.</p>
 <p>Connector URL</p><p><code>${e(origin)}/mcp</code></p>
 <p>Setup</p><ul>${items}</ul>
 <p>Version ${e(version)}. Source and setup steps: <code>github.com/JayPengX/iCloud-MCP</code></p>`,

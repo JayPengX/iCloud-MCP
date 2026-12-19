@@ -1,6 +1,6 @@
-# iCloud Mail MCP
+# iCloud MCP
 
-A small MCP server that lets your AI assistant (Claude, or any app that supports remote MCP connectors) **read your iCloud Mail**. You run it on your own free Cloudflare account, so your Apple password never goes to anyone else: it lives as a secret in your Cloudflare account and nowhere else.
+A small MCP server that lets your AI assistant (Claude, or any app that supports remote MCP connectors) use your **iCloud Mail, Calendars, Reminders and Contacts**. You run it on your own free Cloudflare account, so your Apple password never goes to anyone else: it lives as a secret in your Cloudflare account and nowhere else.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/JayPengX/iCloud-MCP)
 
@@ -8,20 +8,29 @@ A small MCP server that lets your AI assistant (Claude, or any app that supports
 
 ## What it can do
 
-| Tool | What it does |
-| --- | --- |
-| `list_mailboxes` | Lists your folders with message and unread counts |
-| `search_messages` | Finds messages in a folder, newest first: by words, sender, recipient, subject, date range, unread or flagged |
-| `read_message` | Reads one message: headers, the body as plain text, and the list of attachments |
+Everything below works with an Apple **app-specific password**, which is all this server needs.
 
-It is **read-only**. It never sends, deletes, moves or marks mail as read.
+| Area | Read | Change |
+| --- | --- | --- |
+| **Mail** (IMAP, SMTP) | `list_mailboxes`, `search_messages`, `read_message` | `send_message` (new mail or a threaded reply), `mark_messages` (read, unread, flagged), `move_messages` (archive, trash, any folder) |
+| **Calendars** (CalDAV) | `list_calendars`, `list_events` (repeating events expanded) | `create_event`, `update_event`, `delete_event` |
+| **Reminders** (CalDAV) | `list_reminders` | `create_reminder`, `update_reminder` (including marking done), `delete_reminder` |
+| **Contacts** (CardDAV) | `search_contacts`, `get_contact` | `create_contact`, `update_contact`, `delete_contact` |
 
-## How it keeps your mail private
+Reading mail never marks it as read. Tools that send, change or delete are marked as such, so apps like Claude ask you before using them. Set `READ_ONLY=true` to hide them completely.
 
-- **Your password stays with you.** iCloud Mail is reached over IMAP with an Apple *app-specific password*. You paste it into your own Cloudflare account as a secret. It is not in this code, not in any log, and the author of this project never sees it.
+### What Apple doesn't allow with an app-specific password
+
+- **Reminders from the newer Reminders app** (lists upgraded in iOS 13 or later) aren't shared over CalDAV, so only older-style lists show up in `list_reminders`. On most accounts that means none; `list_reminders` then says so.
+- **Notes**: only very old notes were ever reachable over IMAP; current iCloud Notes are not.
+- **iCloud Drive, Photos, Find My, Messages, Keychain, Health**: Apple offers no app-password access to these.
+
+## How it keeps your account private
+
+- **Your password stays with you.** You paste your app-specific password into your own Cloudflare account as a secret. It is not in this code, not in any log, and the author of this project never sees it.
 - **Only you can connect.** When an app connects, a sign-in page on your server asks for your iCloud Mail address and the same app-specific password you saved in Cloudflare. Without them, nobody gets a token, even if they know your server's address. There is no extra password to make up or remember.
-- **Cutting access is one step.** Revoke the app-specific password at Apple and every connected app is cut off at once (the server can no longer reach your mail, and its tokens stop working when you save a new one).
-- **Nothing is stored.** Each request opens a fresh connection to iCloud, reads what was asked and closes it. The only things kept (in Cloudflare KV) are a random signing secret, counters of wrong sign-in tries and used one-time sign-in codes.
+- **Cutting access is one step.** Revoke the app-specific password at Apple and every connected app is cut off at once (the server can no longer reach your account, and its tokens stop working when you save a new one).
+- **Nothing is stored.** Each request opens a fresh connection to iCloud, does what was asked and closes it. The only things kept (in Cloudflare KV) are a random signing secret, counters of wrong sign-in tries, used one-time sign-in codes, and where iCloud keeps your calendars and contacts.
 - **Tokens can't be used to guess your password.** Every token is signed with your app password mixed with that random secret, so someone holding a token (or the public code) can't test guesses offline.
 - **Wrong tries are limited** to 10 per hour per network (one IPv4 address, or one IPv6 /64 block). There is no shared limit, so someone guessing from elsewhere can't lock you out.
 - **Sign-ins only return to known apps**: Claude (`claude.ai`, `claude.com`) and apps on your own computer (`localhost`). You can allow others with `ALLOWED_REDIRECT_URIS`.
@@ -77,6 +86,8 @@ Or in the Cloudflare dashboard: **Workers & Pages** › your Worker › **Settin
 
 Always choose type **Secret**, never a plain-text variable: a plain-text variable shows its value in the dashboard to anyone who opens it. A Worker can't tell the two apart while it runs, so this project checks before each deploy instead: `wrangler deploy` stops if either name appears under `[vars]` in `wrangler.toml`. A value typed into the dashboard as plain text can't be caught that way, so pick Secret there.
 
+Optionally add a plain variable `DEFAULT_TIMEZONE` with your time zone (like `Asia/Taipei`) so calendar times are shown and entered in it.
+
 Open your server's address in a browser. Every line of the setup checklist should show ✓.
 
 ### 4. Connect it to Claude
@@ -85,7 +96,7 @@ Open your server's address in a browser. Every line of the setup checklist shoul
 2. Paste your server's address with `/mcp` at the end, like `https://icloud-mcp.<your-subdomain>.workers.dev/mcp`.
 3. Press **Connect**. Your server's sign-in page opens: type your iCloud Mail address and the app-specific password, then press **Allow**.
 
-Try asking: *"What unread mail do I have from this week?"*
+Try asking: *"What unread mail do I have from this week?"* or *"What's on my calendar tomorrow?"*
 
 Other MCP apps work the same way: give them the `/mcp` address and sign in the same way.
 
@@ -96,32 +107,36 @@ Other MCP apps work the same way: give them the `/mcp` address and sign in the s
 | `ICLOUD_USERNAME` | secret | required | iCloud Mail address; also what you type to sign in |
 | `ICLOUD_APP_PASSWORD` | secret | required | Apple app-specific password; also what you type to sign in, and changing it signs every app out |
 | `TOKEN_SECRET` | secret | none | Optional: a random string of 32+ characters to sign tokens with instead of the secret kept in KV; change it to sign every app out |
+| `DEFAULT_TIMEZONE` | variable | `UTC` | Time zone for calendar and reminder times, like `Asia/Taipei` |
+| `READ_ONLY` | variable | `false` | Set to `true` to offer only the tools that read |
+| `ICLOUD_FROM`, `ICLOUD_FROM_NAME` | variable | your address | Send from one of your iCloud aliases, and with a display name |
 | `ALLOWED_REDIRECT_URIS` | variable | none | Extra sign-in return addresses to allow, separated by commas |
 | `ALLOW_LOCALHOST` | variable | `true` | Set to `false` to stop `localhost` apps from connecting |
-| `IMAP_HOST`, `IMAP_PORT` | variable | `imap.mail.me.com`, `993` | Point it at another IMAP server (it works with most) |
-| `STATE` | KV binding | created on deploy | The random signing secret, wrong-try counters and used sign-in codes |
+| `IMAP_HOST`, `IMAP_PORT`, `SMTP_HOST`, `SMTP_PORT`, `CALDAV_URL`, `CARDDAV_URL` | variable | iCloud's | Point it at another provider's servers (most standard ones work) |
+| `STATE` | KV binding | created on deploy | The random signing secret, wrong-try counters, used sign-in codes, and where iCloud keeps your calendars and contacts |
 
 ## How it works
 
 - `src/oauth.js`: OAuth 2.1 with PKCE and dynamic client registration, which is what Claude's custom connectors use. Tokens are signed with a key made from a random secret (created on first use and kept in KV, or `TOKEN_SECRET`) plus your app password, so they need no database and all stop working when either changes. Access tokens last 1 hour, refresh tokens 30 days.
 - `src/mcp.js`: the MCP endpoint (Streamable HTTP, JSON responses, no sessions).
-- `src/imap.js`: a small IMAP client over Cloudflare's TCP sockets (`cloudflare:sockets`). It opens folders read-only (`EXAMINE`) and uses `BODY.PEEK`, so reading never marks mail as read.
-- `src/mime.js`: reads the message text, HTML and attachment names, including Chinese and other non-English mail (UTF-8, Big5 and other character sets).
-
+- `src/imap.js`, `src/smtp.js`: small IMAP and SMTP clients over Cloudflare's TCP sockets (`cloudflare:sockets`). Reading uses `EXAMINE` and `BODY.PEEK`, so it never marks mail as read. Sent mail is kept in Sent Messages.
+- `src/dav.js`, `src/calendar.js`, `src/contacts.js`: CalDAV and CardDAV over `fetch`, with iCalendar and vCard reading and writing (`src/ical.js`), time zones through `Intl`, and repeating events expanded.
+- `src/mime.js`: reads message text, HTML and attachment names, including Chinese and other non-English mail (UTF-8, Big5 and other character sets).
 - `scripts/check-config.mjs`: runs before every `wrangler deploy` and `wrangler dev` (and in the tests) and stops if a secret was written into `wrangler.toml` as a plain-text variable.
 
 No npm packages are used at run time.
 
 ```sh
-npm test        # runs the tests against a fake IMAP server
+npm test        # runs the tests against fake IMAP, SMTP, CalDAV and CardDAV servers
 npm run dev     # runs it locally; put test secrets in .dev.vars (see .dev.vars.example)
 ```
 
 ## Good to know
 
 - Messages larger than 10 MB are read from their first 2 MB only; the reply says so.
-- Attachments are listed (name, type, size) but not downloaded.
-- Email is written by other people. A message could contain text that tries to give your AI instructions, so the server tells the AI to treat mail as information only. Keep that in mind when you let an AI act on what it reads.
+- Attachments are listed (name, type, size) but not downloaded, and `send_message` sends plain text without attachments.
+- Changing a repeating event changes every occurrence.
+- Email, events and contacts are written by other people. A message could contain text that tries to give your AI instructions, so the server tells the AI to treat that content as information only. Keep that in mind when you let an AI act on what it reads.
 - Cloudflare's free Workers plan is enough for personal use.
 
 ## License
@@ -132,15 +147,17 @@ MIT
 
 ## 繁體中文
 
-讓你的 AI 助理（Claude 或任何支援遠端 MCP 連接器的 App）**讀取你的 iCloud 郵件**。伺服器架在你自己的免費 Cloudflare 帳號上，Apple 密碼只存在你的 Cloudflare 密鑰裡，不會交給任何人，包括這個專案的作者。
+讓你的 AI 助理（Claude 或任何支援遠端 MCP 連接器的 App）使用你的 **iCloud 郵件、行事曆、提醒事項和聯絡人**。伺服器架在你自己的免費 Cloudflare 帳號上，Apple 密碼只存在你的 Cloudflare 密鑰裡，不會交給任何人，包括這個專案的作者。
 
-**功能（唯讀）：** 列出資料夾、搜尋郵件（關鍵字、寄件人、主旨、日期、未讀）、讀取單封郵件的內文和附件清單。不會寄信、刪信、移動信件，也不會把信標成已讀。
+**功能：** 郵件可以搜尋、閱讀、寄信（也能回覆並串在原本的對話裡）、標記已讀或旗標、移到其他資料夾或垃圾桶；行事曆可以列出（重複事件會展開）、新增、修改、刪除活動；提醒事項和聯絡人也都能讀取和修改。讀信不會把信標成已讀。會寄出、修改或刪除東西的工具都有標示，Claude 用之前會先問你；設定 `READ_ONLY=true` 可以只留下讀取的工具。
+
+**做不到的：** 新版「提醒事項」App（iOS 13 之後升級過的清單）Apple 不透過 CalDAV 分享，所以通常讀不到；「備忘錄」、iCloud 雲碟、照片、尋找、訊息都不支援 App 專用密碼。
 
 **架設步驟：**
 
 1. 到 [account.apple.com](https://account.apple.com) › 登入與安全性 › App 專用密碼，建立一組（例如命名為 `Cloudflare MCP`）並複製下來。
 2. 按上方的 **Deploy to Cloudflare**，或用指令 `npx wrangler deploy` 部署。
-3. 設定兩個密鑰：`ICLOUD_USERNAME`（你的 iCloud 郵件地址）、`ICLOUD_APP_PASSWORD`（第 1 步的 App 專用密碼）。類型一定要選 Secret，不要用一般文字變數（Plaintext），一般變數的值會直接顯示在後台。可以用 `npx wrangler secret put 名稱`，或在 Cloudflare 後台 Workers & Pages › 你的 Worker › Settings › Variables and Secrets 新增，類型選 Secret。
+3. 設定兩個密鑰：`ICLOUD_USERNAME`（你的 iCloud 郵件地址）、`ICLOUD_APP_PASSWORD`（第 1 步的 App 專用密碼）。類型一定要選 Secret，不要用一般文字變數（Plaintext），一般變數的值會直接顯示在後台。可以用 `npx wrangler secret put 名稱`，或在 Cloudflare 後台 Workers & Pages › 你的 Worker › Settings › Variables and Secrets 新增。另外可以加一個一般變數 `DEFAULT_TIMEZONE`，填 `Asia/Taipei`，行事曆時間就會用台灣時間。
 4. 在 Claude 的 自訂（Customize）› 連接器 › 新增自訂連接器，貼上 `https://你的網址/mcp`，按連接後輸入同一組 iCloud 郵件地址和 App 專用密碼，再按 Allow。
 
 **想中斷存取：** 到 Apple 帳號撤銷那組 App 專用密碼，所有已連接的 App 都會失去存取。

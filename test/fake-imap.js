@@ -20,8 +20,9 @@ export const MESSAGES = {
   },
 };
 
-export function fakeConnect({ password = 'abcd-efgh-ijkl-mnop', literalPlus = true, log = [] } = {}) {
-  return function connect() {
+export function fakeConnect({ password = 'abcd-efgh-ijkl-mnop', literalPlus = true, log = [], hangStatus = null, smtp = null, state = { appended: [], sentIds: [] } } = {}) {
+  return function connect(addr, opts) {
+    if (smtp && addr.port === 587) return smtp(addr, opts);
     let push;
     const readable = new ReadableStream({
       start(c) {
@@ -40,11 +41,11 @@ export function fakeConnect({ password = 'abcd-efgh-ijkl-mnop', literalPlus = tr
       const verb = rest.join(' ');
       const ok = (t = 'done') => send(`${tag} OK ${t}\r\n`);
       if (/^CAPABILITY/i.test(verb)) {
-        send(`* CAPABILITY IMAP4rev1 ${literalPlus ? 'LITERAL+' : ''}\r\n`);
+        send(`* CAPABILITY IMAP4rev1 MOVE UIDPLUS ${literalPlus ? 'LITERAL+' : ''}\r\n`);
         return ok();
       }
       if (/^LOGIN /i.test(verb)) {
-        return verb.includes(`"${password}"`) ? ok('[CAPABILITY IMAP4rev1 LITERAL+] Logged in') : send(`${tag} NO [AUTHENTICATIONFAILED] Authentication failed.\r\n`);
+        return verb.includes(`"${password}"`) ? ok(`[CAPABILITY IMAP4rev1 MOVE UIDPLUS${literalPlus ? ' LITERAL+' : ''}] Logged in`) : send(`${tag} NO [AUTHENTICATIONFAILED] Authentication failed.\r\n`);
       }
       if (/^LIST /i.test(verb)) {
         send('* LIST (\\HasNoChildren) "/" "INBOX"\r\n');
@@ -55,14 +56,34 @@ export function fakeConnect({ password = 'abcd-efgh-ijkl-mnop', literalPlus = tr
       }
       if (/^STATUS /i.test(verb)) {
         const name = /^STATUS (".*?"|\S+)/i.exec(verb)[1];
+        if (hangStatus && name.includes(hangStatus)) return; // never answers
         send(`* STATUS ${name} (MESSAGES 2 UNSEEN 1)\r\n`);
         return ok();
+      }
+      if (/^SELECT /i.test(verb)) {
+        send('* 2 EXISTS\r\n');
+        return ok('[READ-WRITE] SELECT completed');
+      }
+      if (/^UID STORE /i.test(verb) || /^UID MOVE /i.test(verb)) return ok();
+      if (/^APPEND /i.test(verb)) {
+        state.appended.push(verb);
+        return ok('[APPENDUID 1 900] done');
       }
       if (/^EXAMINE /i.test(verb)) {
         send('* 2 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n');
         return ok('[READ-ONLY] EXAMINE completed');
       }
       if (/^UID SEARCH/i.test(verb)) {
+        if (/HEADER Message-ID/i.test(verb)) {
+          const id = /"(<[^"]+>)"/.exec(verb)?.[1];
+          send(`* SEARCH${state.sentIds.includes(id) ? ' 777' : ''}\r\n`);
+          return ok();
+        }
+        const uidSet = /UID SEARCH UID (\S+)/i.exec(verb);
+        if (uidSet) {
+          send(`* SEARCH ${uidSet[1].split(',').filter((u) => MESSAGES[u]).join(' ')}\r\n`);
+          return ok();
+        }
         if (/UNSEEN/.test(verb)) send('* SEARCH 102\r\n');
         else if (/CHARSET UTF-8/.test(verb)) send('* SEARCH 101\r\n');
         else send('* SEARCH 101 102\r\n');
@@ -80,6 +101,7 @@ export function fakeConnect({ password = 'abcd-efgh-ijkl-mnop', literalPlus = tr
           if (/INTERNALDATE/.test(m[2])) items += ` INTERNALDATE "${msg.date}"`;
           if (/RFC822\.SIZE/.test(m[2])) items += ` RFC822.SIZE ${msg.raw.length}`;
           if (/ENVELOPE/.test(m[2])) items += ` ENVELOPE ${msg.env}`;
+          if (/HEADER\.FIELDS \(REFERENCES\)/.test(m[2])) items += ` BODY[HEADER.FIELDS (REFERENCES)] {32}\r\nReferences: <r0@example.com>\r\n\r\n`;
           if (/BODY\.PEEK\[\]/.test(m[2])) {
             const bytes = te.encode(msg.raw);
             items += ` BODY[] {${bytes.length}}\r\n${bin(bytes)}`;

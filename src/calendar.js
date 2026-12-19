@@ -1,0 +1,560 @@
+// Calendars and reminders over iCloud CalDAV.
+import { Dav, DavError } from './dav.js';
+import { textOf, findAll } from './xml.js';
+import {
+  durationMs, escapeText, exdatesOf, formatInZone, icsDate, icsUtc, occurrences, parseIcs, prop,
+  randomUid, readInput, readTime, serialize, setProp, unescapeText, validZone,
+} from './ical.js';
+
+const ACTS = 'This changes the real iCloud account: it shows up on every device signed in to it.';
+
+export const CALENDAR_TOOLS = [
+  {
+    name: 'list_calendars',
+    title: 'List calendars and reminder lists',
+    description: 'List the iCloud calendars and, where iCloud shares them, reminder lists, with what each holds (events, reminders or both).',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  },
+  {
+    name: 'list_events',
+    title: 'List events',
+    description:
+      'List calendar events between two times, soonest first, with repeating events expanded into their dates. Defaults to the next 7 days across all calendars. Times are shown in the server\'s time zone unless you pass time_zone.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        start: { type: 'string', description: 'From this time, like 2026-12-20 or 2026-12-20T09:00. Default now.' },
+        end: { type: 'string', description: 'Up to this time. Default 7 days after start.' },
+        calendar: { type: 'string', description: 'Only this calendar (name or id from list_calendars).' },
+        text: { type: 'string', description: 'Only events whose title, place or notes contain this.' },
+        time_zone: { type: 'string', description: 'IANA time zone for input and output, like Asia/Taipei.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Most events to return (default 50).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  },
+  {
+    name: 'create_event',
+    title: 'Create an event',
+    description: `Add an event to an iCloud calendar. ${ACTS}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        start: { type: 'string', description: '2026-12-20T14:30 (in time_zone), or 2026-12-20 for an all-day event.' },
+        end: { type: 'string', description: 'End time, or for all-day events the last day. Default 1 hour after start (all-day: same day).' },
+        calendar: { type: 'string', description: 'Calendar name or id. Default: the first calendar that holds events.' },
+        location: { type: 'string' },
+        notes: { type: 'string' },
+        url: { type: 'string' },
+        alert_minutes_before: { type: 'integer', minimum: 0, maximum: 40320, description: 'Add an alert this many minutes before.' },
+        time_zone: { type: 'string', description: 'IANA time zone the times are in. Default: the server\'s.' },
+      },
+      required: ['title', 'start'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  {
+    name: 'update_event',
+    title: 'Change an event',
+    description: `Change an event's title, times, place, notes or link. For a repeating event this changes every occurrence. ${ACTS}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The event id from list_events.' },
+        title: { type: 'string' },
+        start: { type: 'string' },
+        end: { type: 'string' },
+        location: { type: 'string', description: 'Empty string removes it.' },
+        notes: { type: 'string', description: 'Empty string removes them.' },
+        url: { type: 'string', description: 'Empty string removes it.' },
+        time_zone: { type: 'string' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  },
+  {
+    name: 'delete_event',
+    title: 'Delete an event',
+    description: `Delete an event (every occurrence, if it repeats). It cannot be brought back. ${ACTS}`,
+    inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'The event id from list_events.' } }, required: ['id'], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  },
+  {
+    name: 'list_reminders',
+    title: 'List reminders',
+    description:
+      'List reminders from the reminder lists iCloud shares over CalDAV. Reminders made in the newer Reminders app (iOS 13 and later) are not shared this way by Apple, so they may be missing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        list: { type: 'string', description: 'Only this list (name or id).' },
+        include_completed: { type: 'boolean', description: 'Also show completed reminders (default false).' },
+        time_zone: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  },
+  {
+    name: 'create_reminder',
+    title: 'Create a reminder',
+    description: `Add a reminder to a CalDAV reminder list. ${ACTS}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        list: { type: 'string', description: 'Reminder list name or id. Default: the first one.' },
+        due: { type: 'string', description: '2026-12-20T09:00 or 2026-12-20.' },
+        notes: { type: 'string' },
+        priority: { type: 'string', enum: ['none', 'low', 'medium', 'high'] },
+        time_zone: { type: 'string' },
+      },
+      required: ['title'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  {
+    name: 'update_reminder',
+    title: 'Change or complete a reminder',
+    description: `Change a reminder, or mark it done or not done. ${ACTS}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The reminder id from list_reminders.' },
+        title: { type: 'string' },
+        due: { type: 'string', description: 'Empty string removes the due date.' },
+        notes: { type: 'string' },
+        completed: { type: 'boolean' },
+        priority: { type: 'string', enum: ['none', 'low', 'medium', 'high'] },
+        time_zone: { type: 'string' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  },
+  {
+    name: 'delete_reminder',
+    title: 'Delete a reminder',
+    description: `Delete a reminder. It cannot be brought back. ${ACTS}`,
+    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  },
+];
+
+const PRIORITY = { none: '0', high: '1', medium: '5', low: '9' };
+const priorityName = (v) => {
+  const n = +v || 0;
+  if (!n) return undefined;
+  return n <= 4 ? 'high' : n === 5 ? 'medium' : 'low';
+};
+
+export class Calendars {
+  constructor(env, deps) {
+    this.env = env;
+    this.dav = new Dav({
+      base: env.CALDAV_URL || 'https://caldav.icloud.com',
+      user: env.ICLOUD_USERNAME,
+      pass: env.ICLOUD_APP_PASSWORD,
+      fetchImpl: deps.fetch,
+      kv: env.STATE,
+      kind: 'caldav',
+    });
+  }
+
+  zone(args) {
+    const tz = args?.time_zone || this.env.DEFAULT_TIMEZONE || 'UTC';
+    if (!validZone(tz)) throw new Error(`Unknown time zone "${tz}". Use an IANA name like Asia/Taipei.`);
+    return tz;
+  }
+
+  async calendars() {
+    if (this._cals) return this._cals;
+    const home = await this.dav.home();
+    const r = await this.dav.propfind(home, '<d:displayname/><d:resourcetype/><c:supported-calendar-component-set/><ic:calendar-color/><d:current-user-privilege-set/>', 1);
+    this._cals = r.items
+      .filter((i) => i.props.resourcetype && findAll(i.props.resourcetype, 'calendar').length)
+      .map((i) => {
+        const comps = findAll(i.props['supported-calendar-component-set'], 'comp').map((c) => c.attrs.name);
+        const privs = findAll(i.props['current-user-privilege-set'], 'privilege').map((p) => p.children[0]?.name);
+        return {
+          id: this.dav.abs(i.href, r.url),
+          name: textOf(i.props.displayname) || i.href.split('/').filter(Boolean).pop(),
+          events: !comps.length || comps.includes('VEVENT'),
+          reminders: comps.includes('VTODO'),
+          read_only: privs.length ? !privs.some((p) => p === 'write' || p === 'all' || p === 'write-content') : undefined,
+          color: textOf(i.props['calendar-color']) || undefined,
+        };
+      });
+    return this._cals;
+  }
+
+  async pick(nameOrId, kind) {
+    const cals = (await this.calendars()).filter((c) => c[kind]);
+    if (!cals.length) {
+      throw new Error(
+        kind === 'reminders'
+          ? 'iCloud shares no reminder lists over CalDAV for this account. Apple does not share lists from the newer Reminders app (iOS 13 and later) this way.'
+          : 'This account has no calendars that hold events.',
+      );
+    }
+    if (!nameOrId) return cals.find((c) => !c.read_only) || cals[0];
+    const want = String(nameOrId).toLowerCase();
+    const hit = cals.find((c) => c.id === nameOrId) || cals.find((c) => c.name.toLowerCase() === want);
+    if (!hit) throw new Error(`No ${kind === 'reminders' ? 'reminder list' : 'calendar'} called "${nameOrId}". Choices: ${cals.map((c) => c.name).join(', ')}`);
+    return hit;
+  }
+
+  async listCalendars() {
+    const cals = await this.calendars();
+    return { calendars: cals, time_zone: this.zone({}) };
+  }
+
+  async listEvents(args = {}) {
+    const tz = this.zone(args);
+    const from = args.start ? readInput(args.start, tz) : { ms: Date.now() };
+    const fromMs = from.allDay ? readInput(`${args.start}T00:00`, tz).ms : from.ms;
+    let toMs;
+    if (args.end) {
+      const e = readInput(args.end, tz);
+      toMs = e.allDay ? readInput(`${args.end}T00:00`, tz).ms + 86400000 : e.ms;
+    } else toMs = fromMs + 7 * 86400000;
+    if (toMs <= fromMs) throw new Error('end must be after start');
+    if (toMs - fromMs > 366 * 86400000) throw new Error('Ask for at most one year at a time');
+    const cals = args.calendar ? [await this.pick(args.calendar, 'events')] : (await this.calendars()).filter((c) => c.events);
+    const body = `<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="${icsUtc(fromMs)}" end="${icsUtc(toMs)}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`;
+    const out = [];
+    const errors = [];
+    await Promise.all(
+      cals.map(async (cal) => {
+        try {
+          const r = await this.dav.report(cal.id, body, 1);
+          for (const item of r.items) {
+            const data = textOf(item.props['calendar-data']);
+            if (!data) continue;
+            out.push(...this.eventsFrom(data, this.dav.abs(item.href, r.url), cal, fromMs, toMs, tz));
+          }
+        } catch (e) {
+          errors.push(`${cal.name}: ${e.message}`);
+        }
+      }),
+    );
+    const want = args.text ? String(args.text).toLowerCase() : null;
+    const list = out
+      .filter((e) => !want || [e.title, e.location, e.notes].some((x) => x && x.toLowerCase().includes(want)))
+      .sort((a, b) => a._ms - b._ms);
+    const limit = Math.min(200, Math.max(1, +args.limit || 50));
+    return {
+      time_zone: tz,
+      from: formatInZone(fromMs, tz),
+      to: formatInZone(toMs, tz),
+      total: list.length,
+      events: list.slice(0, limit).map(({ _ms, ...e }) => e),
+      errors: errors.length ? errors : undefined,
+    };
+  }
+
+  eventsFrom(data, href, cal, fromMs, toMs, tz) {
+    const ics = parseIcs(data);
+    const vcal = ics.children.find((c) => c.name === 'VCALENDAR') || ics;
+    const events = vcal.children.filter((c) => c.name === 'VEVENT');
+    const overrides = new Map();
+    for (const ev of events) {
+      const rid = prop(ev, 'RECURRENCE-ID');
+      if (rid) overrides.set(readTime(rid, tz)?.ms, ev);
+    }
+    const out = [];
+    for (const ev of events) {
+      const start = readTime(prop(ev, 'DTSTART'), tz);
+      if (!start) continue;
+      const endProp = readTime(prop(ev, 'DTEND'), tz);
+      const dur = endProp ? endProp.ms - start.ms : prop(ev, 'DURATION') ? durationMs(prop(ev, 'DURATION').value) : start.allDay ? 86400000 : 0;
+      const isOverride = !!prop(ev, 'RECURRENCE-ID');
+      const rrule = prop(ev, 'RRULE');
+      let starts;
+      if (rrule && !isOverride) {
+        starts = occurrences(start, rrule.value, exdatesOf(ev, tz), fromMs - Math.max(dur, 0), toMs, tz).filter((ms) => !overrides.has(ms));
+      } else {
+        starts = start.ms < toMs && start.ms + Math.max(dur, 1) > fromMs ? [start.ms] : [];
+      }
+      for (const ms of starts) {
+        if (ms + Math.max(dur, 1) <= fromMs) continue;
+        out.push(this.describe(ev, href, cal, ms, dur, start.allDay, !!rrule || isOverride, tz));
+      }
+    }
+    return out;
+  }
+
+  describe(ev, href, cal, ms, dur, allDay, repeats, tz) {
+    const txt = (n) => (prop(ev, n) ? unescapeText(prop(ev, n).value) : undefined);
+    const day = (t) => new Date(t).toISOString().slice(0, 10);
+    const notes = txt('DESCRIPTION');
+    return {
+      _ms: ms,
+      id: href,
+      calendar: cal.name,
+      title: txt('SUMMARY') || '(no title)',
+      start: allDay ? day(ms) : formatInZone(ms, tz),
+      end: allDay ? day(ms + dur - 86400000 >= ms ? ms + dur - 86400000 : ms) : formatInZone(ms + dur, tz),
+      all_day: allDay || undefined,
+      location: txt('LOCATION'),
+      notes: notes && notes.length > 2000 ? notes.slice(0, 2000) + '…' : notes,
+      url: prop(ev, 'URL')?.value,
+      repeats: repeats || undefined,
+      status: prop(ev, 'STATUS')?.value?.toLowerCase(),
+    };
+  }
+
+  async getObject(id) {
+    const href = this.dav.abs(String(id).split('#')[0]);
+    if (!/\.ics$/i.test(href)) throw new Error('That id is not an event or reminder id from this server');
+    await this.dav.home();
+    if (!href.startsWith(this.dav._home)) throw new Error('That id does not belong to this account\'s calendars');
+    const r = await this.dav.request('GET', href, { ok: [200] });
+    return { href, etag: r.etag, ics: parseIcs(r.text) };
+  }
+
+  async put(href, ics, etag, create) {
+    const headers = { 'content-type': 'text/calendar; charset=utf-8' };
+    if (create) headers['if-none-match'] = '*';
+    else if (etag) headers['if-match'] = etag;
+    try {
+      await this.dav.request('PUT', href, { body: serialize(ics), headers, ok: [200, 201, 204] });
+    } catch (e) {
+      if (e instanceof DavError && e.status === 412) throw new Error('It was changed on another device just now. Read it again and retry.');
+      throw e;
+    }
+  }
+
+  setTimes(ev, args, tz, { isNew }) {
+    if (args.start === undefined && args.end === undefined) return;
+    const oldStart = readTime(prop(ev, 'DTSTART'), tz);
+    const oldEnd = readTime(prop(ev, 'DTEND'), tz);
+    const start = args.start !== undefined ? readInput(args.start, tz) : oldStart;
+    let end;
+    if (args.end !== undefined && args.end !== '') {
+      end = readInput(args.end, tz);
+      if (start.allDay !== end.allDay) throw new Error('start and end must both be dates or both be times');
+      if (start.allDay) end = { ...end, ms: end.ms + 86400000 };
+    } else if (!isNew && oldStart && oldEnd && args.start !== undefined) {
+      end = { allDay: start.allDay, ms: start.ms + (oldEnd.ms - oldStart.ms) };
+    } else if (!isNew && oldEnd) {
+      end = oldEnd;
+    } else {
+      end = { allDay: start.allDay, ms: start.ms + (start.allDay ? 86400000 : 3600000) };
+    }
+    if (end.ms <= start.ms) throw new Error('end must be after start');
+    ev.props = ev.props.filter((p) => p.name !== 'DURATION');
+    const d = (t) => new Date(t.ms);
+    if (start.allDay) {
+      setProp(ev, 'DTSTART', icsDate(d(start).getUTCFullYear(), d(start).getUTCMonth() + 1, d(start).getUTCDate()), ';VALUE=DATE');
+      setProp(ev, 'DTEND', icsDate(d(end).getUTCFullYear(), d(end).getUTCMonth() + 1, d(end).getUTCDate()), ';VALUE=DATE');
+    } else {
+      setProp(ev, 'DTSTART', icsUtc(start.ms));
+      setProp(ev, 'DTEND', icsUtc(end.ms));
+    }
+  }
+
+  setText(comp, name, value) {
+    if (value === undefined) return;
+    setProp(comp, name, value === '' ? null : escapeText(value));
+  }
+
+  touch(comp, isNew) {
+    const now = icsUtc(Date.now());
+    setProp(comp, 'DTSTAMP', now);
+    setProp(comp, 'LAST-MODIFIED', now);
+    if (isNew) setProp(comp, 'CREATED', now);
+    else setProp(comp, 'SEQUENCE', String((+(prop(comp, 'SEQUENCE')?.value) || 0) + 1));
+  }
+
+  async createEvent(args) {
+    const tz = this.zone(args);
+    const cal = await this.pick(args.calendar, 'events');
+    if (cal.read_only) throw new Error(`The calendar "${cal.name}" is read-only`);
+    const uid = randomUid();
+    const ev = { name: 'VEVENT', props: [{ name: 'UID', params: '', value: uid }], children: [] };
+    this.touch(ev, true);
+    this.setText(ev, 'SUMMARY', args.title);
+    this.setTimes(ev, args, tz, { isNew: true });
+    this.setText(ev, 'LOCATION', args.location);
+    this.setText(ev, 'DESCRIPTION', args.notes);
+    if (args.url) setProp(ev, 'URL', String(args.url));
+    if (Number.isInteger(args.alert_minutes_before)) {
+      ev.children.push({
+        name: 'VALARM',
+        props: [
+          { name: 'ACTION', params: '', value: 'DISPLAY' },
+          { name: 'DESCRIPTION', params: '', value: escapeText(args.title) },
+          { name: 'TRIGGER', params: '', value: `-PT${args.alert_minutes_before}M` },
+        ],
+        children: [],
+      });
+    }
+    const ics = { name: 'ROOT', props: [], children: [{ name: 'VCALENDAR', props: [{ name: 'VERSION', params: '', value: '2.0' }, { name: 'PRODID', params: '', value: '-//icloud-mcp//EN' }], children: [ev] }] };
+    const href = new URL(`${encodeURIComponent(uid)}.ics`, cal.id.endsWith('/') ? cal.id : cal.id + '/').toString();
+    await this.put(href, ics, null, true);
+    return { created: true, id: href, calendar: cal.name, ...this.summary(ev, tz) };
+  }
+
+  summary(comp, tz) {
+    const s = readTime(prop(comp, 'DTSTART') || prop(comp, 'DUE'), tz);
+    const e = readTime(prop(comp, 'DTEND'), tz);
+    const fmt = (t, isEnd) => (!t ? undefined : t.allDay ? new Date(t.ms - (isEnd ? 86400000 : 0)).toISOString().slice(0, 10) : formatInZone(t.ms, tz));
+    return { title: unescapeText(prop(comp, 'SUMMARY')?.value || ''), start: fmt(s), end: fmt(e, true) };
+  }
+
+  master(ics, kind) {
+    const vcal = ics.children.find((c) => c.name === 'VCALENDAR') || ics;
+    const list = vcal.children.filter((c) => c.name === kind);
+    const m = list.find((c) => !prop(c, 'RECURRENCE-ID')) || list[0];
+    if (!m) throw new Error(kind === 'VEVENT' ? 'That id is not an event' : 'That id is not a reminder');
+    return m;
+  }
+
+  async updateEvent(args) {
+    const tz = this.zone(args);
+    const { href, etag, ics } = await this.getObject(args.id);
+    const ev = this.master(ics, 'VEVENT');
+    this.setText(ev, 'SUMMARY', args.title);
+    this.setTimes(ev, args, tz, { isNew: false });
+    this.setText(ev, 'LOCATION', args.location);
+    this.setText(ev, 'DESCRIPTION', args.notes);
+    if (args.url !== undefined) setProp(ev, 'URL', args.url === '' ? null : String(args.url));
+    this.touch(ev, false);
+    await this.put(href, ics, etag, false);
+    return { updated: true, id: href, repeats: !!prop(ev, 'RRULE') || undefined, ...this.summary(ev, tz) };
+  }
+
+  async deleteObject(args, kind) {
+    const { href, etag, ics } = await this.getObject(args.id);
+    const comp = this.master(ics, kind);
+    const headers = etag ? { 'if-match': etag } : {};
+    await this.dav.request('DELETE', href, { headers, ok: [200, 204] });
+    return { deleted: true, id: href, title: unescapeText(prop(comp, 'SUMMARY')?.value || '') };
+  }
+
+  async listReminders(args = {}) {
+    const tz = this.zone(args);
+    const lists = args.list ? [await this.pick(args.list, 'reminders')] : (await this.calendars()).filter((c) => c.reminders);
+    if (!lists.length) await this.pick(null, 'reminders'); // throws the explanation
+    const filter = '<c:comp-filter name="VTODO"/>';
+    const body = `<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR">${filter}</c:comp-filter></c:filter></c:calendar-query>`;
+    const out = [];
+    const errors = [];
+    await Promise.all(
+      lists.map(async (list) => {
+        try {
+          const r = await this.dav.report(list.id, body, 1);
+          for (const item of r.items) {
+            const data = textOf(item.props['calendar-data']);
+            if (!data) continue;
+            const ics = parseIcs(data);
+            const vcal = ics.children.find((c) => c.name === 'VCALENDAR') || ics;
+            for (const t of vcal.children.filter((c) => c.name === 'VTODO')) {
+              const done = prop(t, 'STATUS')?.value === 'COMPLETED' || !!prop(t, 'COMPLETED');
+              if (done && !args.include_completed) continue;
+              const due = readTime(prop(t, 'DUE'), tz);
+              out.push({
+                id: this.dav.abs(item.href, r.url),
+                list: list.name,
+                title: unescapeText(prop(t, 'SUMMARY')?.value || '(no title)'),
+                due: due ? (due.allDay ? new Date(due.ms).toISOString().slice(0, 10) : formatInZone(due.ms, tz)) : undefined,
+                completed: done || undefined,
+                priority: priorityName(prop(t, 'PRIORITY')?.value),
+                notes: prop(t, 'DESCRIPTION') ? unescapeText(prop(t, 'DESCRIPTION').value).slice(0, 2000) : undefined,
+                _due: due ? due.ms : Infinity,
+              });
+            }
+          }
+        } catch (e) {
+          errors.push(`${list.name}: ${e.message}`);
+        }
+      }),
+    );
+    out.sort((a, b) => a._due - b._due);
+    const limit = Math.min(200, Math.max(1, +args.limit || 100));
+    return { time_zone: tz, total: out.length, reminders: out.slice(0, limit).map(({ _due, ...r }) => r), errors: errors.length ? errors : undefined };
+  }
+
+  setDue(t, due, tz) {
+    if (due === undefined) return;
+    if (due === '') return setProp(t, 'DUE', null);
+    const d = readInput(due, tz);
+    const day = new Date(d.ms);
+    if (d.allDay) setProp(t, 'DUE', icsDate(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate()), ';VALUE=DATE');
+    else setProp(t, 'DUE', icsUtc(d.ms));
+  }
+
+  async createReminder(args) {
+    const tz = this.zone(args);
+    const list = await this.pick(args.list, 'reminders');
+    const uid = randomUid();
+    const t = { name: 'VTODO', props: [{ name: 'UID', params: '', value: uid }, { name: 'STATUS', params: '', value: 'NEEDS-ACTION' }], children: [] };
+    this.touch(t, true);
+    this.setText(t, 'SUMMARY', args.title);
+    this.setText(t, 'DESCRIPTION', args.notes);
+    this.setDue(t, args.due, tz);
+    if (args.priority) setProp(t, 'PRIORITY', PRIORITY[args.priority] || '0');
+    const ics = { name: 'ROOT', props: [], children: [{ name: 'VCALENDAR', props: [{ name: 'VERSION', params: '', value: '2.0' }, { name: 'PRODID', params: '', value: '-//icloud-mcp//EN' }], children: [t] }] };
+    const href = new URL(`${encodeURIComponent(uid)}.ics`, list.id.endsWith('/') ? list.id : list.id + '/').toString();
+    await this.put(href, ics, null, true);
+    return { created: true, id: href, list: list.name, title: args.title };
+  }
+
+  async updateReminder(args) {
+    const tz = this.zone(args);
+    const { href, etag, ics } = await this.getObject(args.id);
+    const t = this.master(ics, 'VTODO');
+    this.setText(t, 'SUMMARY', args.title);
+    this.setText(t, 'DESCRIPTION', args.notes);
+    this.setDue(t, args.due, tz);
+    if (args.priority) setProp(t, 'PRIORITY', PRIORITY[args.priority] || '0');
+    if (args.completed === true) {
+      setProp(t, 'STATUS', 'COMPLETED');
+      setProp(t, 'COMPLETED', icsUtc(Date.now()));
+      setProp(t, 'PERCENT-COMPLETE', '100');
+    } else if (args.completed === false) {
+      setProp(t, 'STATUS', 'NEEDS-ACTION');
+      setProp(t, 'COMPLETED', null);
+      setProp(t, 'PERCENT-COMPLETE', null);
+    }
+    this.touch(t, false);
+    await this.put(href, ics, etag, false);
+    return { updated: true, id: href, title: unescapeText(prop(t, 'SUMMARY')?.value || ''), completed: prop(t, 'STATUS')?.value === 'COMPLETED' };
+  }
+}
+
+export async function callCalendarTool(cal, name, args) {
+  switch (name) {
+    case 'list_calendars':
+      return cal.listCalendars(args);
+    case 'list_events':
+      return cal.listEvents(args);
+    case 'create_event':
+      return cal.createEvent(args);
+    case 'update_event':
+      return cal.updateEvent(args);
+    case 'delete_event':
+      return cal.deleteObject(args, 'VEVENT');
+    case 'list_reminders':
+      return cal.listReminders(args);
+    case 'create_reminder':
+      return cal.createReminder(args);
+    case 'update_reminder':
+      return cal.updateReminder(args);
+    case 'delete_reminder':
+      return cal.deleteObject(args, 'VTODO');
+    default:
+      return undefined;
+  }
+}
+

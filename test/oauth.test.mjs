@@ -74,7 +74,9 @@ test('full sign-in, MCP calls, refresh', async () => {
   const n = await rpc(env, t.access_token, { jsonrpc: '2.0', method: 'notifications/initialized' });
   assert.equal(n.status, 202);
   const list = await (await rpc(env, t.access_token, { jsonrpc: '2.0', id: 2, method: 'tools/list' })).json();
-  assert.deepEqual(list.result.tools.map((x) => x.name), ['list_mailboxes', 'search_messages', 'read_message']);
+  const names = list.result.tools.map((x) => x.name);
+  for (const n of ['list_mailboxes', 'search_messages', 'read_message', 'send_message', 'list_events', 'create_event', 'list_reminders', 'search_contacts', 'create_contact']) assert.ok(names.includes(n), n);
+  for (const t of list.result.tools) assert.equal(typeof t.annotations.readOnlyHint, 'boolean', t.name);
   const s = await (await rpc(env, t.access_token, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'search_messages', arguments: { unread_only: true } } })).json();
   assert.equal(s.result.structuredContent.messages[0].uid, 102);
 
@@ -202,4 +204,14 @@ test('the app password works with or without dashes, and the address with or wit
   assert.equal((await signIn(env, { username: 'example.user', password: 'ABCDEFGHIJKLMNOP' })).res.status, 302);
   assert.equal((await signIn(env, { username: ' example.user@icloud.com ', password: 'abcd efgh ijkl mnop' })).res.status, 302);
   assert.equal((await signIn(env, { username: 'example.user@gmail.com', password: 'abcd-efgh-ijkl-mnop' })).res.status, 401);
+});
+
+test('READ_ONLY hides and refuses every tool that changes the account', async () => {
+  const env = { ...base(), READ_ONLY: 'true' };
+  const t = await tokens(env);
+  const list = await (await rpc(env, t.access_token, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).json();
+  assert.ok(list.result.tools.length >= 8);
+  assert.ok(list.result.tools.every((x) => x.annotations.readOnlyHint));
+  const r = await (await rpc(env, t.access_token, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'send_message', arguments: { to: ['a@example.com'], body: 'x' } } })).json();
+  assert.equal(r.error.code, -32602);
 });

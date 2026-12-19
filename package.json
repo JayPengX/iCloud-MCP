@@ -1,7 +1,7 @@
 {
   "name": "icloud-mcp",
-  "version": "0.1.0",
-  "description": "A self-hosted MCP server on Cloudflare Workers that lets your AI assistant read your iCloud Mail. Your app-specific password stays in your own Cloudflare account.",
+  "version": "0.2.0",
+  "description": "A self-hosted MCP server on Cloudflare Workers that lets your AI assistant use your iCloud Mail, Calendars, Reminders and Contacts. Your app-specific password stays in your own Cloudflare account.",
   "scripts": {
     "test": "node scripts/check-config.mjs && node --test test/*.test.mjs",
     "predeploy": "node scripts/check-config.mjs",

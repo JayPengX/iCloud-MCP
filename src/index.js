@@ -4,7 +4,7 @@ import { handle } from './app.js';
 export default {
   async fetch(request, env) {
     try {
-      return await handle(request, env, { connect });
+      return await handle(request, env, { connect, fetch: (...a) => fetch(...a) });
     } catch (e) {
       // Never echo request bodies or secrets; the message is ours or the mail server's.
       console.error('icloud-mcp error:', e?.message || e);

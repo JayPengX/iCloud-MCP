@@ -1,4 +1,4 @@
-# iCloud Mail MCP - Cloudflare Worker config.
+# iCloud MCP - Cloudflare Worker config.
 # Secrets (set them yourself, never commit them): ICLOUD_USERNAME, ICLOUD_APP_PASSWORD.
 name = "icloud-mcp"
 main = "src/index.js"
@@ -13,6 +13,11 @@ binding = "STATE"
 # Runs before every `wrangler deploy` and `wrangler dev`: stops if a secret was put in [vars].
 [build]
 command = "node scripts/check-config.mjs"
+
+# Optional settings (plain variables, never secrets), for example:
+# [vars]
+# DEFAULT_TIMEZONE = "Asia/Taipei"
+# READ_ONLY = "true"
 
 [observability]
 enabled = true

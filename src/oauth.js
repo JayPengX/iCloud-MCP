@@ -9,7 +9,7 @@
 import { b64url, fromB64url, json, sameBytes, sha256, te, utf8 } from './util.js';
 import { approvePage, messagePage } from './pages.js';
 
-export const SCOPE = 'mail.read';
+export const SCOPE = 'icloud';
 const ACCESS_TTL = 60 * 60;
 const REFRESH_TTL = 30 * 24 * 60 * 60;
 const CODE_TTL = 5 * 60;
@@ -128,7 +128,7 @@ export function resourceMetadata(origin) {
     authorization_servers: [origin],
     scopes_supported: [SCOPE],
     bearer_methods_supported: ['header'],
-    resource_name: 'iCloud Mail',
+    resource_name: 'iCloud',
   };
 }
 

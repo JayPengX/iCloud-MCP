@@ -1,0 +1,99 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Calendars } from '../src/calendar.js';
+import { occurrences, readTime, zonedToUtc, formatInZone, foldLine, parseIcs, serialize } from '../src/ical.js';
+import { fakeDav } from './fake-dav.js';
+
+const env = { ICLOUD_USERNAME: 'owner@example.com', ICLOUD_APP_PASSWORD: 'abcd-efgh-ijkl-mnop', DEFAULT_TIMEZONE: 'Asia/Taipei' };
+const D = (s) => Date.parse(s);
+
+test('time zones', () => {
+  assert.equal(zonedToUtc(2026, 12, 20, 10, 0, 0, 'Asia/Taipei'), D('2026-12-20T02:00:00Z'));
+  assert.equal(formatInZone(D('2026-12-20T02:00:00Z'), 'Asia/Taipei'), '2026-12-20T10:00:00+08:00');
+  // New York, across the March DST change
+  assert.equal(zonedToUtc(2026, 3, 9, 9, 0, 0, 'America/New_York'), D('2026-03-09T13:00:00Z'));
+  assert.equal(readTime({ name: 'DTSTART', params: ';TZID=Asia/Taipei', value: '20261220T100000' }).ms, D('2026-12-20T02:00:00Z'));
+});
+
+test('repeating rules', () => {
+  const start = readTime({ params: ';TZID=America/New_York', value: '20260302T090000' });
+  const weekly = occurrences(start, 'FREQ=WEEKLY;BYDAY=MO,WE', [D('2026-03-04T14:00:00Z')], D('2026-03-01T00:00:00Z'), D('2026-03-12T00:00:00Z'), 'UTC');
+  assert.deepEqual(weekly.map((x) => new Date(x).toISOString()), ['2026-03-02T14:00:00.000Z', '2026-03-09T13:00:00.000Z', '2026-03-11T13:00:00.000Z']);
+  const monthly = occurrences(readTime({ params: '', value: '20260131T080000Z' }), 'FREQ=MONTHLY;COUNT=3', [], 0, D('2027-01-01T00:00:00Z'), 'UTC');
+  assert.deepEqual(monthly.map((x) => new Date(x).toISOString().slice(0, 10)), ['2026-01-31', '2026-03-31', '2026-05-31'], 'months without a 31st are skipped, not counted');
+  const daily = occurrences(readTime({ params: ';VALUE=DATE', value: '20261220' }), 'FREQ=DAILY;UNTIL=20261222', [], 0, D('2027-01-01T00:00:00Z'), 'UTC');
+  assert.equal(daily.length, 3);
+});
+
+test('folding keeps characters whole and round-trips', () => {
+  const long = 'DESCRIPTION:' + '中文'.repeat(40);
+  const folded = foldLine(long);
+  for (const l of folded.split('\r\n')) assert.ok(new TextEncoder().encode(l).length <= 75);
+  const ics = parseIcs(`BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n${folded}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n`);
+  assert.equal(ics.children[0].children[0].props[0].value, '中文'.repeat(40));
+  assert.match(serialize(ics), /^BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDESCRIPTION:/);
+});
+
+test('calendars: discovery, events with repeats, create, update, delete', async () => {
+  const store = new Map();
+  store.set('/123/calendars/home/class.ics', {
+    etag: '"x1"',
+    data: 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:class\r\nDTSTART;TZID=Asia/Taipei:20261214T080000\r\nDTEND;TZID=Asia/Taipei:20261214T085000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\nEXDATE;TZID=Asia/Taipei:20261228T080000\r\nSUMMARY:英文課\r\nLOCATION:教室 201\\, 二樓\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n',
+  });
+  store.set('/123/calendars/home/trip.ics', {
+    etag: '"x2"',
+    data: 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:trip\r\nDTSTART;VALUE=DATE:20261224\r\nDTEND;VALUE=DATE:20261226\r\nSUMMARY:Trip\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n',
+  });
+  const log = [];
+  const cal = new Calendars(env, { fetch: fakeDav({ store, log }) });
+  const list = await cal.listCalendars();
+  assert.deepEqual(list.calendars.map((c) => [c.name, c.events, c.reminders, c.read_only]), [
+    ['個人', true, false, false],
+    ['Work', true, false, true],
+    ['Reminders', false, true, false],
+  ]);
+  const ev = await cal.listEvents({ start: '2026-12-20', end: '2027-01-10' });
+  assert.deepEqual(ev.events.map((e) => [e.title, e.start]), [
+    ['英文課', '2026-12-21T08:00:00+08:00'],
+    ['Trip', '2026-12-24'],
+    ['英文課', '2027-01-04T08:00:00+08:00'],
+  ]);
+  assert.equal(ev.events[0].location, '教室 201, 二樓');
+  assert.equal(ev.events[1].end, '2026-12-25');
+  assert.ok(log.some((l) => l.startsWith('PROPFIND https://p01-caldav.icloud.com/123/principal/')), 'follows the redirect with sign-in kept');
+
+  const created = await cal.createEvent({ title: '社團; 會議', start: '2026-12-22T15:00', location: '圖書館', alert_minutes_before: 10 });
+  assert.equal(created.calendar, '個人');
+  assert.equal(created.start, '2026-12-22T15:00:00+08:00');
+  assert.equal(created.end, '2026-12-22T16:00:00+08:00');
+  const stored = store.get(new URL(created.id).pathname).data;
+  assert.match(stored, /SUMMARY:社團\\; 會議/);
+  assert.match(stored, /DTSTART:20261222T070000Z/);
+  assert.match(stored, /TRIGGER:-PT10M/);
+  await assert.rejects(cal.createEvent({ title: 'x', start: '2026-12-22T15:00', calendar: 'Work' }), /read-only/);
+
+  const upd = await cal.updateEvent({ id: created.id, start: '2026-12-22T16:00', notes: '帶筆電' });
+  assert.equal(upd.end, '2026-12-22T17:00:00+08:00', 'keeps the length when only the start moves');
+  assert.match(store.get(new URL(created.id).pathname).data, /SEQUENCE:1/);
+  const del = await cal.deleteObject({ id: created.id }, 'VEVENT');
+  assert.equal(del.title, '社團; 會議');
+  assert.equal(store.has(new URL(created.id).pathname), false);
+  await assert.rejects(cal.updateEvent({ id: 'https://evil.example/x.ics' }), /does not belong/);
+});
+
+test('reminders: list, create, complete; and a clear message when iCloud shares none', async () => {
+  const store = new Map();
+  const cal = new Calendars(env, { fetch: fakeDav({ store }) });
+  const r = await cal.createReminder({ title: '交學習歷程', due: '2026-12-31', priority: 'high' });
+  assert.equal(r.list, 'Reminders');
+  let list = await cal.listReminders({});
+  assert.deepEqual(list.reminders.map((x) => [x.title, x.due, x.priority]), [['交學習歷程', '2026-12-31', 'high']]);
+  await cal.updateReminder({ id: r.id, completed: true });
+  list = await cal.listReminders({});
+  assert.equal(list.total, 0);
+  list = await cal.listReminders({ include_completed: true });
+  assert.equal(list.reminders[0].completed, true);
+
+  const none = new Calendars(env, { fetch: fakeDav({ collections: [{ href: '/123/calendars/home/', name: 'Home', comps: ['VEVENT'] }] }) });
+  await assert.rejects(none.listReminders({}), /newer Reminders app/);
+});

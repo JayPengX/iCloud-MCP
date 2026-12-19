@@ -141,9 +141,18 @@ export class ImapClient {
   }
 
   async fill() {
-    const { value, done } = await withTimeout(this.reader.read(), this.timeoutMs, 'The mail server took too long to answer');
-    if (done) throw new ImapError('The mail server closed the connection', 'io');
-    this.q.push(value);
+    let r;
+    try {
+      r = await withTimeout(this.reader.read(), this.timeoutMs, 'The mail server took too long to answer');
+    } catch (e) {
+      this.broken = true;
+      throw new ImapError(e?.message || 'Reading from the mail server failed', 'io');
+    }
+    if (r.done) {
+      this.broken = true;
+      throw new ImapError('The mail server closed the connection', 'io');
+    }
+    this.q.push(r.value);
   }
 
   async readLine() {
@@ -180,7 +189,12 @@ export class ImapClient {
   }
 
   async write(bytes) {
-    await withTimeout(this.writer.write(bytes), this.timeoutMs, 'Writing to the mail server timed out');
+    try {
+      await withTimeout(this.writer.write(bytes), this.timeoutMs, 'Writing to the mail server timed out');
+    } catch (e) {
+      this.broken = true;
+      throw new ImapError(e?.message || 'Writing to the mail server failed', 'io');
+    }
   }
 
   get literalPlus() {
@@ -311,12 +325,42 @@ export class ImapClient {
     return out;
   }
 
+  // ---- changes (these need a read-write SELECT) ----
+
+  async select(name) {
+    await this.run(['SELECT', astring(name)]);
+    this.selected = name;
+  }
+
+  async uidStore(uids, op, flags) {
+    if (!uids.length) return;
+    await this.run(['UID', 'STORE', uids.join(','), `${op}FLAGS.SILENT`, `(${flags.join(' ')})`]);
+  }
+
+  async uidMove(uids, dest) {
+    if (!uids.length) return;
+    if (this.caps.has('MOVE')) {
+      await this.run(['UID', 'MOVE', uids.join(','), astring(dest)]);
+      return;
+    }
+    await this.run(['UID', 'COPY', uids.join(','), astring(dest)]);
+    await this.uidStore(uids, '+', ['\\Deleted']);
+    if (this.caps.has('UIDPLUS')) await this.run(['UID', 'EXPUNGE', uids.join(',')]);
+    else await this.run(['EXPUNGE']);
+  }
+
+  async append(name, flags, bytes) {
+    await this.run(['APPEND', astring(name), `(${flags.join(' ')})`, { literal: bytes }]);
+  }
+
   async logout() {
     if (this.closed) return;
     this.closed = true;
-    try {
-      await withTimeout(this.run(['LOGOUT']), 3000);
-    } catch {}
+    if (!this.broken) {
+      try {
+        await withTimeout(this.run(['LOGOUT']), 3000);
+      } catch {}
+    }
     try {
       await this.socket.close();
     } catch {}
