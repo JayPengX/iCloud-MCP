@@ -1,0 +1,6 @@
+# A long passphrase only you know. You type it once each time you connect an app.
+OWNER_PASSWORD=
+# Your iCloud Mail address, for example you@icloud.com
+ICLOUD_USERNAME=
+# An app-specific password from account.apple.com (Sign-In and Security > App-Specific Passwords)
+ICLOUD_APP_PASSWORD=

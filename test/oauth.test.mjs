@@ -1,0 +1,151 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { handle } from '../src/app.js';
+import { fakeConnect } from './fake-imap.js';
+import { b64url, sha256 } from '../src/util.js';
+
+class KV {
+  constructor() { this.m = new Map(); }
+  async get(k) { return this.m.has(k) ? this.m.get(k) : null; }
+  async put(k, v) { this.m.set(k, v); }
+}
+
+const ORIGIN = 'https://icloud.example.com';
+const CB = 'https://claude.ai/api/mcp/auth_callback';
+const base = () => ({
+  OWNER_PASSWORD: 'correct horse battery staple',
+  ICLOUD_USERNAME: 'jay@icloud.com',
+  ICLOUD_APP_PASSWORD: 'abcd-efgh-ijkl-mnop',
+  STATE: new KV(),
+});
+const deps = { connect: fakeConnect() };
+const call = (env, path, init = {}) => handle(new Request(ORIGIN + path, init), env, deps);
+const form = (o) => ({ method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(o).toString() });
+
+async function signIn(env, { passphrase = env.OWNER_PASSWORD, redirect = CB } = {}) {
+  const reg = await call(env, '/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ client_name: 'Claude', redirect_uris: [redirect] }) });
+  assert.equal(reg.status, 201);
+  const { client_id } = await reg.json();
+  const verifier = 'v'.repeat(50);
+  const challenge = b64url(await sha256(verifier));
+  const q = { response_type: 'code', client_id, redirect_uri: redirect, code_challenge: challenge, code_challenge_method: 'S256', state: 'st8', resource: ORIGIN + '/mcp' };
+  const page = await call(env, '/authorize?' + new URLSearchParams(q));
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.match(html, /Claude/);
+  assert.match(html, /claude\.ai/);
+  const res = await call(env, '/authorize', form({ ...q, passphrase, decision: 'allow' }));
+  return { res, client_id, verifier, redirect };
+}
+
+async function tokens(env) {
+  const { res, client_id, verifier, redirect } = await signIn(env);
+  assert.equal(res.status, 302);
+  const loc = new URL(res.headers.get('location'));
+  assert.equal(loc.origin + loc.pathname, CB);
+  assert.equal(loc.searchParams.get('state'), 'st8');
+  const code = loc.searchParams.get('code');
+  const t = await call(env, '/token', form({ grant_type: 'authorization_code', code, client_id, redirect_uri: redirect, code_verifier: verifier }));
+  assert.equal(t.status, 200);
+  const body = await t.json();
+  return { ...body, client_id, code, verifier, redirect };
+}
+
+const rpc = (env, token, msg) => call(env, '/mcp', { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(msg) });
+
+test('discovery documents', async () => {
+  const env = base();
+  const meta = await (await call(env, '/.well-known/oauth-authorization-server')).json();
+  assert.equal(meta.token_endpoint, ORIGIN + '/token');
+  assert.deepEqual(meta.code_challenge_methods_supported, ['S256']);
+  const pr = await (await call(env, '/.well-known/oauth-protected-resource/mcp')).json();
+  assert.equal(pr.resource, ORIGIN + '/mcp');
+  const r = await call(env, '/mcp', { method: 'POST', body: '{}' });
+  assert.equal(r.status, 401);
+  assert.match(r.headers.get('www-authenticate'), /resource_metadata="https:\/\/icloud\.example\.com\/\.well-known\/oauth-protected-resource"/);
+});
+
+test('full sign-in, MCP calls, refresh', async () => {
+  const env = base();
+  const t = await tokens(env);
+  assert.equal(t.token_type, 'Bearer');
+
+  const init = await (await rpc(env, t.access_token, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } })).json();
+  assert.equal(init.result.protocolVersion, '2025-06-18');
+  const n = await rpc(env, t.access_token, { jsonrpc: '2.0', method: 'notifications/initialized' });
+  assert.equal(n.status, 202);
+  const list = await (await rpc(env, t.access_token, { jsonrpc: '2.0', id: 2, method: 'tools/list' })).json();
+  assert.deepEqual(list.result.tools.map((x) => x.name), ['list_mailboxes', 'search_messages', 'read_message']);
+  const s = await (await rpc(env, t.access_token, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'search_messages', arguments: { unread_only: true } } })).json();
+  assert.equal(s.result.structuredContent.messages[0].uid, 102);
+
+  // batch: an error in one call does not break the next
+  const b = await (await rpc(env, t.access_token, [
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'read_message', arguments: { uid: 999 } } },
+    { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'read_message', arguments: { uid: 101 } } },
+  ])).json();
+  assert.equal(b[0].result.isError, true);
+  assert.match(b[1].result.structuredContent.body, /開會/);
+
+  // the code works only once
+  const again = await call(env, '/token', form({ grant_type: 'authorization_code', code: t.code, client_id: t.client_id, redirect_uri: t.redirect, code_verifier: t.verifier }));
+  assert.equal(again.status, 400);
+
+  const r = await call(env, '/token', form({ grant_type: 'refresh_token', refresh_token: t.refresh_token, client_id: t.client_id }));
+  assert.equal(r.status, 200);
+  const fresh = await r.json();
+  assert.equal((await rpc(env, fresh.access_token, { jsonrpc: '2.0', id: 6, method: 'ping' })).status, 200);
+
+  // a refresh token cannot be used as an access token
+  assert.equal((await rpc(env, t.refresh_token, { jsonrpc: '2.0', id: 7, method: 'ping' })).status, 401);
+
+  // changing the passphrase signs everyone out
+  env.OWNER_PASSWORD = 'a completely new passphrase';
+  assert.equal((await rpc(env, fresh.access_token, { jsonrpc: '2.0', id: 8, method: 'ping' })).status, 401);
+  const r2 = await call(env, '/token', form({ grant_type: 'refresh_token', refresh_token: fresh.refresh_token, client_id: t.client_id }));
+  assert.equal(r2.status, 401);
+});
+
+test('wrong passphrase is refused and limited', async () => {
+  const env = base();
+  for (let i = 0; i < 10; i++) {
+    const { res } = await signIn(env, { passphrase: 'nope' });
+    assert.equal(res.status, 401);
+  }
+  const { res } = await signIn(env);
+  assert.equal(res.status, 429);
+});
+
+test('wrong PKCE verifier is refused', async () => {
+  const env = base();
+  const { res, client_id, redirect } = await signIn(env);
+  const code = new URL(res.headers.get('location')).searchParams.get('code');
+  const t = await call(env, '/token', form({ grant_type: 'authorization_code', code, client_id, redirect_uri: redirect, code_verifier: 'x'.repeat(50) }));
+  assert.equal(t.status, 400);
+});
+
+test('unknown return addresses cannot register', async () => {
+  const env = base();
+  const reg = await call(env, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://evil.example/cb'] }) });
+  assert.equal(reg.status, 400);
+  const ok = await call(env, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['http://localhost:33418/callback'] }) });
+  assert.equal(ok.status, 201);
+  const env2 = { ...base(), ALLOWED_REDIRECT_URIS: 'https://evil.example/cb' };
+  assert.equal((await call(env2, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://evil.example/cb'] }) })).status, 201);
+});
+
+test('not set up: short or missing passphrase', async () => {
+  const env = { ...base(), OWNER_PASSWORD: 'short' };
+  assert.equal((await call(env, '/mcp', { method: 'POST', body: '{}' })).status, 503);
+  assert.equal((await call(env, '/authorize?client_id=x')).status, 503);
+  const home = await (await call(env, '/')).text();
+  assert.match(home, /✗/);
+});
+
+test('deny goes back to the app with access_denied', async () => {
+  const env = base();
+  const reg = await (await call(env, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [CB] }) })).json();
+  const q = { response_type: 'code', client_id: reg.client_id, redirect_uri: CB, code_challenge: b64url(await sha256('v'.repeat(50))), code_challenge_method: 'S256', state: 's' };
+  const res = await call(env, '/authorize', form({ ...q, decision: 'deny' }));
+  assert.equal(new URL(res.headers.get('location')).searchParams.get('error'), 'access_denied');
+});

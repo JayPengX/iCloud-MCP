@@ -1,0 +1,19 @@
+{
+  "name": "icloud-mcp",
+  "version": "0.1.0",
+  "description": "A self-hosted MCP server on Cloudflare Workers that lets your AI assistant read your iCloud Mail. Your app-specific password stays in your own Cloudflare account.",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "wrangler": "^4.176.0"
+  },
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  }
+}
