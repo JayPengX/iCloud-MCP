@@ -1,7 +1,9 @@
 // Owner-only OAuth 2.1 for one person's MCP server.
-// Tokens are HMAC-signed and stateless; the signing key comes from OWNER_PASSWORD
-// (plus TOKEN_SECRET if set), so changing either one signs every client out.
-// KV (STATE) only holds failed-sign-in counters and used one-time codes.
+// Tokens are HMAC-signed and stateless. The signing key mixes a random secret
+// (made once and kept in KV, or TOKEN_SECRET if set) with OWNER_PASSWORD:
+// nobody can test passphrase guesses offline against a token, because they
+// would also need the random secret, and changing either one signs every client out.
+// KV (STATE) also holds failed-sign-in counters and used one-time codes.
 import { b64url, fromB64url, json, sameBytes, sha256, te, utf8 } from './util.js';
 import { approvePage, messagePage } from './pages.js';
 
@@ -18,15 +20,31 @@ export const CLAUDE_CALLBACKS = ['https://claude.ai/api/mcp/auth_callback', 'htt
 const now = () => Math.floor(Date.now() / 1000);
 
 export function ownerReady(env) {
-  return typeof env.OWNER_PASSWORD === 'string' && env.OWNER_PASSWORD.length >= MIN_PASSWORD;
+  const hasSecret = !!env.STATE || (typeof env.TOKEN_SECRET === 'string' && env.TOKEN_SECRET.length >= 32);
+  return hasSecret && typeof env.OWNER_PASSWORD === 'string' && env.OWNER_PASSWORD.length >= MIN_PASSWORD;
+}
+
+// A random secret made on first use. Without it, a token would only be as strong as the passphrase.
+async function rootSecret(env) {
+  if (typeof env.TOKEN_SECRET === 'string' && env.TOKEN_SECRET.length >= 32) return env.TOKEN_SECRET;
+  const KEY = 'signing-secret:v1';
+  let v = await env.STATE.get(KEY);
+  if (!v) {
+    await env.STATE.put(KEY, b64url(crypto.getRandomValues(new Uint8Array(32))));
+    // Read back so two first requests at once settle on whichever write won.
+    v = await env.STATE.get(KEY);
+  }
+  if (!v) throw new Error('Could not create the signing secret in KV');
+  return v;
 }
 
 let keyCache = { source: null, key: null };
 async function signingKey(env) {
-  const source = `${env.OWNER_PASSWORD}\u0000${env.TOKEN_SECRET || ''}`;
+  const root = await rootSecret(env);
+  const source = `${root}\u0000${env.OWNER_PASSWORD}`;
   if (keyCache.source === source) return keyCache.key;
-  const base = await crypto.subtle.importKey('raw', te.encode(env.OWNER_PASSWORD), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const raw = await crypto.subtle.sign('HMAC', base, te.encode(`icloud-mcp signing v1\u0000${env.TOKEN_SECRET || ''}`));
+  const base = await crypto.subtle.importKey('raw', te.encode(root), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const raw = await crypto.subtle.sign('HMAC', base, te.encode(`icloud-mcp signing v2\u0000${env.OWNER_PASSWORD}`));
   const key = await crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
   keyCache = { source, key };
   return key;
@@ -193,7 +211,7 @@ function backToApp(req, params) {
 export async function authorize(request, env) {
   const url = new URL(request.url);
   if (!ownerReady(env)) {
-    return messagePage('Not set up yet', `This server needs an OWNER_PASSWORD secret of at least ${MIN_PASSWORD} characters before anyone can connect. See the README.`, 503);
+    return messagePage('Not set up yet', `This server needs an OWNER_PASSWORD secret of at least ${MIN_PASSWORD} characters and its STATE KV namespace before anyone can connect. See the README.`, 503);
   }
   const params = request.method === 'POST' ? await request.formData() : url.searchParams;
   const check = await readAuthParams(env, params);

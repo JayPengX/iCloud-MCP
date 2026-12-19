@@ -14,7 +14,7 @@ const ORIGIN = 'https://icloud.example.com';
 const CB = 'https://claude.ai/api/mcp/auth_callback';
 const base = () => ({
   OWNER_PASSWORD: 'correct horse battery staple',
-  ICLOUD_USERNAME: 'jay@icloud.com',
+  ICLOUD_USERNAME: 'owner@example.com',
   ICLOUD_APP_PASSWORD: 'abcd-efgh-ijkl-mnop',
   STATE: new KV(),
 });
@@ -148,4 +148,31 @@ test('deny goes back to the app with access_denied', async () => {
   const q = { response_type: 'code', client_id: reg.client_id, redirect_uri: CB, code_challenge: b64url(await sha256('v'.repeat(50))), code_challenge_method: 'S256', state: 's' };
   const res = await call(env, '/authorize', form({ ...q, decision: 'deny' }));
   assert.equal(new URL(res.headers.get('location')).searchParams.get('error'), 'access_denied');
+});
+
+test('tokens cannot be checked against passphrase guesses without the random KV secret', async () => {
+  const a = base();
+  const b = { ...base(), OWNER_PASSWORD: a.OWNER_PASSWORD };
+  const reg = (env) => call(env, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [CB] }) }).then((r) => r.json());
+  const [ca, cb] = [await reg(a), await reg(b)];
+  // Same passphrase, different random secret: the signatures differ, so the passphrase alone verifies nothing.
+  assert.notEqual(ca.client_id.split('.')[1], cb.client_id.split('.')[1]);
+  assert.ok(a.STATE.m.get('signing-secret:v1').length >= 40);
+  // A client registered on one server is unknown to the other.
+  const q = { response_type: 'code', client_id: ca.client_id, redirect_uri: CB, code_challenge: b64url(await sha256('v'.repeat(50))), code_challenge_method: 'S256' };
+  assert.equal((await call(b, '/authorize?' + new URLSearchParams(q))).status, 400);
+  // Losing the KV secret signs everyone out.
+  const t = await tokens(a);
+  a.STATE.m.delete('signing-secret:v1');
+  assert.equal((await rpc(a, t.access_token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 401);
+});
+
+test('needs KV or a long TOKEN_SECRET', async () => {
+  const env = { ...base(), STATE: undefined };
+  assert.equal((await call(env, '/mcp', { method: 'POST', body: '{}' })).status, 503);
+  const short = { ...env, TOKEN_SECRET: 'too-short' };
+  assert.equal((await call(short, '/mcp', { method: 'POST', body: '{}' })).status, 503);
+  const ok = { ...env, TOKEN_SECRET: 'x'.repeat(40) };
+  const reg = await call(ok, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [CB] }) });
+  assert.equal(reg.status, 201);
 });

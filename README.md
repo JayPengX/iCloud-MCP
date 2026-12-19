@@ -21,7 +21,8 @@ It is **read-only**. It never sends, deletes, moves or marks mail as read.
 - **Your password stays with you.** iCloud Mail is reached over IMAP with an Apple *app-specific password*. You paste it into your own Cloudflare account as a secret. It is not in this code, not in any log, and the author of this project never sees it.
 - **Only you can connect.** When an app connects, a sign-in page on your server asks for your *owner passphrase* (a secret you choose). Without it, nobody gets a token, even if they know your server's address.
 - **Cutting access is one step.** Change the `OWNER_PASSWORD` secret and every connected app is signed out at once. Or revoke the app-specific password at Apple.
-- **Nothing is stored.** Each request opens a fresh connection to iCloud, reads what was asked and closes it. The only things kept (in Cloudflare KV) are counters of wrong passphrases and used one-time sign-in codes.
+- **Nothing is stored.** Each request opens a fresh connection to iCloud, reads what was asked and closes it. The only things kept (in Cloudflare KV) are a random signing secret, counters of wrong passphrases and used one-time sign-in codes.
+- **Tokens can't be used to guess your passphrase.** Every token is signed with your passphrase mixed with that random secret, so someone holding a token (or the public code) can't test passphrase guesses offline.
 - **Wrong passphrases are limited** to 10 per hour per IP address and 50 per hour overall.
 - **Sign-ins only return to known apps**: Claude (`claude.ai`, `claude.com`) and apps on your own computer (`localhost`). You can allow others with `ALLOWED_REDIRECT_URIS`.
 
@@ -95,15 +96,15 @@ Other MCP apps work the same way: give them the `/mcp` address and sign in with 
 | `OWNER_PASSWORD` | secret | required | Owner passphrase; changing it signs every app out |
 | `ICLOUD_USERNAME` | secret | required | iCloud Mail address |
 | `ICLOUD_APP_PASSWORD` | secret | required | Apple app-specific password |
-| `TOKEN_SECRET` | secret | none | Optional extra signing secret; change it to sign every app out without changing your passphrase |
+| `TOKEN_SECRET` | secret | none | Optional: a random string of 32+ characters to sign tokens with instead of the secret kept in KV; change it to sign every app out |
 | `ALLOWED_REDIRECT_URIS` | variable | none | Extra sign-in return addresses to allow, separated by commas |
 | `ALLOW_LOCALHOST` | variable | `true` | Set to `false` to stop `localhost` apps from connecting |
 | `IMAP_HOST`, `IMAP_PORT` | variable | `imap.mail.me.com`, `993` | Point it at another IMAP server (it works with most) |
-| `STATE` | KV binding | created on deploy | Wrong-passphrase counters and used sign-in codes |
+| `STATE` | KV binding | created on deploy | The random signing secret, wrong-passphrase counters and used sign-in codes |
 
 ## How it works
 
-- `src/oauth.js`: OAuth 2.1 with PKCE and dynamic client registration, which is what Claude's custom connectors use. Tokens are signed with a key derived from your passphrase, so they need no database and all stop working when the passphrase changes. Access tokens last 1 hour, refresh tokens 30 days.
+- `src/oauth.js`: OAuth 2.1 with PKCE and dynamic client registration, which is what Claude's custom connectors use. Tokens are signed with a key made from a random secret (created on first use and kept in KV, or `TOKEN_SECRET`) plus your passphrase, so they need no database and all stop working when either changes. Access tokens last 1 hour, refresh tokens 30 days.
 - `src/mcp.js`: the MCP endpoint (Streamable HTTP, JSON responses, no sessions).
 - `src/imap.js`: a small IMAP client over Cloudflare's TCP sockets (`cloudflare:sockets`). It opens folders read-only (`EXAMINE`) and uses `BODY.PEEK`, so reading never marks mail as read.
 - `src/mime.js`: reads the message text, HTML and attachment names, including Chinese and other non-English mail (UTF-8, Big5 and other character sets).

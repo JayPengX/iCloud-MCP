@@ -5,7 +5,7 @@ import { mutf7Decode, mutf7Encode, imapDate, internalDate, htmlToText } from '..
 import { Mail } from '../src/tools.js';
 import { fakeConnect } from './fake-imap.js';
 
-const env = { ICLOUD_USERNAME: 'jay@icloud.com', ICLOUD_APP_PASSWORD: 'abcd-efgh-ijkl-mnop' };
+const env = { ICLOUD_USERNAME: 'owner@example.com', ICLOUD_APP_PASSWORD: 'abcd-efgh-ijkl-mnop' };
 
 test('parses fetch responses with literals and nested lists', () => {
   const s = '* 1 FETCH (UID 7 FLAGS (\\Seen \\Flagged) BODY[HEADER.FIELDS (SUBJECT)] {5}\r\nHi\r\n\r ENVELOPE (NIL "a \\"q\\"" NIL))';
@@ -77,10 +77,10 @@ for (const literalPlus of [true, false]) {
 
 test('wrong app password gives a clear error and tries the short user name too', async () => {
   const log = [];
-  const mail = new Mail({ ...env, ICLOUD_APP_PASSWORD: 'wrong' }, fakeConnect({ log }));
+  const mail = new Mail({ ICLOUD_USERNAME: 'example.user@icloud.com', ICLOUD_APP_PASSWORD: 'wrong' }, fakeConnect({ log }));
   await assert.rejects(mail.search({}), /iCloud refused the sign-in/);
   assert.equal(log.filter((l) => /LOGIN/.test(l)).length, 2);
-  assert.ok(log.some((l) => /LOGIN "jay" /.test(l)));
+  assert.ok(log.some((l) => /LOGIN "example.user" /.test(l)));
 });
 
 test('missing secrets', async () => {

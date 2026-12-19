@@ -20,7 +20,7 @@ export async function handle(request, env, deps) {
 
   if (path === '/mcp') {
     if (!ownerReady(env)) {
-      return json({ error: `Not set up: the owner needs to set an OWNER_PASSWORD secret of at least ${MIN_PASSWORD} characters.` }, 503, CORS);
+      return json({ error: `Not set up: the owner needs an OWNER_PASSWORD secret of at least ${MIN_PASSWORD} characters and the STATE KV namespace.` }, 503, CORS);
     }
     const grant = await checkBearer(request, env);
     if (!grant) {
@@ -41,7 +41,7 @@ export async function handle(request, env, deps) {
         [`OWNER_PASSWORD secret (${MIN_PASSWORD}+ characters)`, ownerReady(env)],
         ['ICLOUD_USERNAME secret', !!env.ICLOUD_USERNAME],
         ['ICLOUD_APP_PASSWORD secret', !!env.ICLOUD_APP_PASSWORD],
-        ['STATE KV namespace (limits wrong passphrases)', !!env.STATE],
+        ['STATE KV namespace (signing secret, wrong-passphrase limits)', !!env.STATE],
       ],
     });
   }

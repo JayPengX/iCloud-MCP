@@ -8,15 +8,15 @@ export const MESSAGES = {
     flags: '(\\Seen)',
     date: '17-Dec-2026 09:30:00 +0800',
     raw:
-      'From: =?UTF-8?B?546L5bCP5piO?= <ming@example.com>\r\nTo: Jay <jay@icloud.com>\r\nSubject: =?UTF-8?B?5pyD6K2w6YCa55+l?=\r\nDate: Thu, 17 Dec 2026 09:30:00 +0800\r\nMessage-ID: <a1@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n明天下午三點開會。\r\nSee you.\r\n',
-    env: '("Thu, 17 Dec 2026 09:30:00 +0800" "=?UTF-8?B?5pyD6K2w6YCa55+l?=" (("=?UTF-8?B?546L5bCP5piO?=" NIL "ming" "example.com")) (("=?UTF-8?B?546L5bCP5piO?=" NIL "ming" "example.com")) NIL (("Jay" NIL "jay" "icloud.com")) NIL NIL NIL "<a1@example.com>")',
+      'From: =?UTF-8?B?546L5bCP5piO?= <ming@example.com>\r\nTo: Owner <owner@example.com>\r\nSubject: =?UTF-8?B?5pyD6K2w6YCa55+l?=\r\nDate: Thu, 17 Dec 2026 09:30:00 +0800\r\nMessage-ID: <a1@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n明天下午三點開會。\r\nSee you.\r\n',
+    env: '("Thu, 17 Dec 2026 09:30:00 +0800" "=?UTF-8?B?5pyD6K2w6YCa55+l?=" (("=?UTF-8?B?546L5bCP5piO?=" NIL "ming" "example.com")) (("=?UTF-8?B?546L5bCP5piO?=" NIL "ming" "example.com")) NIL (("Owner" NIL "owner" "example.com")) NIL NIL NIL "<a1@example.com>")',
   },
   102: {
     flags: '()',
     date: '18-Dec-2026 20:00:00 +0000',
     raw:
-      'From: Shop <news@shop.example>\r\nTo: jay@icloud.com\r\nSubject: Sale\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="b1"\r\n\r\n--b1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><style>p{}</style><p>Hello &amp; welcome</p><a href="https://shop.example/x">Shop now</a></html>\r\n--b1\r\nContent-Type: application/pdf; name="bill.pdf"\r\nContent-Disposition: attachment; filename="bill.pdf"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b1--\r\n',
-    env: '(NIL {4}\r\nSale (("Shop" NIL "news" "shop.example")) NIL NIL ((NIL NIL "jay" "icloud.com")) NIL NIL NIL NIL)',
+      'From: Shop <news@shop.example>\r\nTo: owner@example.com\r\nSubject: Sale\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="b1"\r\n\r\n--b1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><style>p{}</style><p>Hello &amp; welcome</p><a href="https://shop.example/x">Shop now</a></html>\r\n--b1\r\nContent-Type: application/pdf; name="bill.pdf"\r\nContent-Disposition: attachment; filename="bill.pdf"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b1--\r\n',
+    env: '(NIL {4}\r\nSale (("Shop" NIL "news" "shop.example")) NIL NIL ((NIL NIL "owner" "example.com")) NIL NIL NIL NIL)',
   },
 };
 
