@@ -1,11 +1,11 @@
 # iCloud Mail MCP - Cloudflare Worker config.
-# Secrets (set them yourself, never commit them): OWNER_PASSWORD, ICLOUD_USERNAME, ICLOUD_APP_PASSWORD.
+# Secrets (set them yourself, never commit them): ICLOUD_USERNAME, ICLOUD_APP_PASSWORD.
 name = "icloud-mcp"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
 
-# Remembers wrong passphrase attempts and used sign-in codes.
+# Holds the random token-signing secret, wrong sign-in tries and used sign-in codes.
 # `wrangler deploy` (4.45+) and the Deploy to Cloudflare button create it for you.
 [[kv_namespaces]]
 binding = "STATE"

@@ -6,7 +6,7 @@ const STYLE = `
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);font:16px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang TC","Helvetica Neue",sans-serif;padding:24px}
 main{width:100%;max-width:420px;background:var(--card);border-radius:20px;padding:28px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
 h1{font-size:22px;margin:0 0 6px}p{margin:8px 0;color:var(--muted)}.who{color:var(--text);font-weight:600}
-label{display:block;margin:18px 0 6px;font-weight:600}input[type=password]{width:100%;font:inherit;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:transparent;color:inherit}
+label{display:block;margin:18px 0 6px;font-weight:600}input[type=password],input[type=email]{width:100%;font:inherit;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:transparent;color:inherit}
 .row{display:flex;flex-direction:row-reverse;gap:10px;margin-top:18px}button{flex:1;font:inherit;font-weight:600;padding:12px;border-radius:12px;border:0;cursor:pointer}
 .go{background:var(--accent);color:#fff}.no{background:transparent;color:var(--text);border:1px solid var(--line)}
 .err{color:var(--bad);font-weight:600}code{font:14px ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}
@@ -41,8 +41,11 @@ export function approvePage({ req, clientName, returnHost, host, error, status =
 <p>After you allow it, you go back to <code>${e(returnHost)}</code>. The app chose its own name, so allow it only if you started this and you know that address.</p>
 ${error ? `<p class="err">${e(error)}</p>` : ''}
 <form method="post" action="/authorize">${hidden}
-<label for="p">Owner passphrase</label>
-<input id="p" type="password" name="passphrase" autocomplete="current-password" autofocus>
+<label for="u">iCloud Mail address</label>
+<input id="u" type="email" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" autofocus>
+<label for="p">App-specific password</label>
+<input id="p" type="password" name="password" autocomplete="current-password">
+<p>The same address and app-specific password that this server's owner saved in Cloudflare.</p>
 <div class="row"><button class="go" name="decision" value="allow">Allow</button><button class="no" name="decision" value="deny">Deny</button></div>
 </form>`,
     status,

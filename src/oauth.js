@@ -1,8 +1,10 @@
 // Owner-only OAuth 2.1 for one person's MCP server.
+// The owner signs in with the same iCloud address and app-specific password the
+// server itself uses (the ICLOUD_USERNAME and ICLOUD_APP_PASSWORD secrets).
 // Tokens are HMAC-signed and stateless. The signing key mixes a random secret
-// (made once and kept in KV, or TOKEN_SECRET if set) with OWNER_PASSWORD:
-// nobody can test passphrase guesses offline against a token, because they
-// would also need the random secret, and changing either one signs every client out.
+// (made once and kept in KV, or TOKEN_SECRET if set) with the app password:
+// nobody can test password guesses offline against a token, because they would
+// also need the random secret, and changing either one signs every client out.
 // KV (STATE) also holds failed-sign-in counters and used one-time codes.
 import { b64url, fromB64url, json, sameBytes, sha256, te, utf8 } from './util.js';
 import { approvePage, messagePage } from './pages.js';
@@ -11,7 +13,7 @@ export const SCOPE = 'mail.read';
 const ACCESS_TTL = 60 * 60;
 const REFRESH_TTL = 30 * 24 * 60 * 60;
 const CODE_TTL = 5 * 60;
-export const MIN_PASSWORD = 16;
+export const MIN_PASSWORD = 12;
 const FAILS_PER_NETWORK_HOUR = 10;
 
 export const CLAUDE_CALLBACKS = ['https://claude.ai/api/mcp/auth_callback', 'https://claude.com/api/mcp/auth_callback'];
@@ -20,10 +22,28 @@ const now = () => Math.floor(Date.now() / 1000);
 
 export function ownerReady(env) {
   const hasSecret = !!env.STATE || (typeof env.TOKEN_SECRET === 'string' && env.TOKEN_SECRET.length >= 32);
-  return hasSecret && typeof env.OWNER_PASSWORD === 'string' && env.OWNER_PASSWORD.length >= MIN_PASSWORD;
+  return hasSecret && !!ownerUser(env) && ownerPassword(env).length >= MIN_PASSWORD;
 }
 
-// A random secret made on first use. Without it, a token would only be as strong as the passphrase.
+// Apple shows app-specific passwords as abcd-efgh-ijkl-mnop; accept them with or without dashes and spaces.
+function normPassword(p) {
+  return String(p || '').replace(/[\s-]/g, '').toLowerCase();
+}
+export function ownerPassword(env) {
+  return normPassword(env.ICLOUD_APP_PASSWORD);
+}
+function ownerUser(env) {
+  return String(env.ICLOUD_USERNAME || '').trim().toLowerCase();
+}
+
+// The address may be typed with or without @icloud.com (or @me.com, @mac.com).
+function sameUser(given, env) {
+  const local = (u) => u.replace(/@(icloud\.com|me\.com|mac\.com)$/, '');
+  const g = String(given || '').trim().toLowerCase();
+  return !!g && local(g) === local(ownerUser(env));
+}
+
+// A random secret made on first use. Without it, a token would only be as strong as the password.
 async function rootSecret(env) {
   if (typeof env.TOKEN_SECRET === 'string' && env.TOKEN_SECRET.length >= 32) return env.TOKEN_SECRET;
   const KEY = 'signing-secret:v1';
@@ -40,10 +60,10 @@ async function rootSecret(env) {
 let keyCache = { source: null, key: null };
 async function signingKey(env) {
   const root = await rootSecret(env);
-  const source = `${root}\u0000${env.OWNER_PASSWORD}`;
+  const source = `${root}\u0000${ownerUser(env)}\u0000${ownerPassword(env)}`;
   if (keyCache.source === source) return keyCache.key;
   const base = await crypto.subtle.importKey('raw', te.encode(root), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const raw = await crypto.subtle.sign('HMAC', base, te.encode(`icloud-mcp signing v2\u0000${env.OWNER_PASSWORD}`));
+  const raw = await crypto.subtle.sign('HMAC', base, te.encode(`icloud-mcp signing v3\u0000${ownerUser(env)}\u0000${ownerPassword(env)}`));
   const key = await crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
   keyCache = { source, key };
   return key;
@@ -126,7 +146,7 @@ function oauthError(error, description, status = 400) {
 // ---------- dynamic client registration ----------
 
 export async function register(request, env) {
-  if (!ownerReady(env)) return oauthError('temporarily_unavailable', 'The owner has not set OWNER_PASSWORD yet', 503);
+  if (!ownerReady(env)) return oauthError('temporarily_unavailable', 'The owner has not set ICLOUD_USERNAME and ICLOUD_APP_PASSWORD yet', 503);
   let body;
   try {
     body = await request.json();
@@ -198,7 +218,7 @@ async function readAuthParams(env, params) {
     resource: p('resource'),
   };
   const client = await unseal(env, req.client_id, 'client');
-  if (!client) return { fatal: 'This app is not registered with this server, or it was registered before the owner changed the passphrase. Remove the connector and add it again.' };
+  if (!client) return { fatal: 'This app is not registered with this server, or it was registered before the owner changed the app password. Remove the connector and add it again.' };
   if (!req.redirect_uri && client.r.length === 1) req.redirect_uri = client.r[0];
   if (!client.r.includes(req.redirect_uri) || !redirectAllowed(req.redirect_uri, env)) return { fatal: 'The return address does not match the one this app registered.' };
   // From here on errors go back to the app.
@@ -217,7 +237,7 @@ function backToApp(req, params) {
 export async function authorize(request, env) {
   const url = new URL(request.url);
   if (!ownerReady(env)) {
-    return messagePage('Not set up yet', `This server needs an OWNER_PASSWORD secret of at least ${MIN_PASSWORD} characters and its STATE KV namespace before anyone can connect. See the README.`, 503);
+    return messagePage('Not set up yet', 'This server needs its ICLOUD_USERNAME and ICLOUD_APP_PASSWORD secrets and its STATE KV namespace before anyone can connect. See the README.', 503);
   }
   const params = request.method === 'POST' ? await request.formData() : url.searchParams;
   const check = await readAuthParams(env, params);
@@ -233,13 +253,13 @@ export async function authorize(request, env) {
   const net = networkOf(request.headers.get('cf-connecting-ip'));
   const count = await failCount(env, net);
   if (count >= FAILS_PER_NETWORK_HOUR) {
-    return approvePage({ req, clientName: client.n, returnHost, host: url.host, error: 'Too many wrong passphrases from this network. Try again in an hour.', status: 429 });
+    return approvePage({ req, clientName: client.n, returnHost, host: url.host, error: 'Too many wrong tries from this network. Try again in an hour.', status: 429 });
   }
-  const given = String(params.get('passphrase') || '');
-  const ok = sameBytes(await sha256(given), await sha256(env.OWNER_PASSWORD));
+  const passOk = sameBytes(await sha256(normPassword(params.get('password'))), await sha256(ownerPassword(env)));
+  const ok = sameUser(params.get('username'), env) && passOk;
   if (!ok) {
     await noteFailure(env, net, count);
-    return approvePage({ req, clientName: client.n, returnHost, host: url.host, error: 'That passphrase is not right.', status: 401 });
+    return approvePage({ req, clientName: client.n, returnHost, host: url.host, error: 'That address or app-specific password is not right.', status: 401 });
   }
   const code = await seal(env, {
     typ: 'code',
@@ -263,7 +283,7 @@ async function issue(env, clientId) {
 }
 
 export async function token(request, env) {
-  if (!ownerReady(env)) return oauthError('temporarily_unavailable', 'The owner has not set OWNER_PASSWORD yet', 503);
+  if (!ownerReady(env)) return oauthError('temporarily_unavailable', 'The owner has not set ICLOUD_USERNAME and ICLOUD_APP_PASSWORD yet', 503);
   let form;
   try {
     const type = request.headers.get('content-type') || '';

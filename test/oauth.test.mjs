@@ -13,7 +13,6 @@ class KV {
 const ORIGIN = 'https://icloud.example.com';
 const CB = 'https://claude.ai/api/mcp/auth_callback';
 const base = () => ({
-  OWNER_PASSWORD: 'correct horse battery staple',
   ICLOUD_USERNAME: 'owner@example.com',
   ICLOUD_APP_PASSWORD: 'abcd-efgh-ijkl-mnop',
   STATE: new KV(),
@@ -22,7 +21,7 @@ const deps = { connect: fakeConnect() };
 const call = (env, path, init = {}) => handle(new Request(ORIGIN + path, init), env, deps);
 const form = (o) => ({ method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(o).toString() });
 
-async function signIn(env, { passphrase = env.OWNER_PASSWORD, redirect = CB } = {}) {
+async function signIn(env, { password = env.ICLOUD_APP_PASSWORD, username = env.ICLOUD_USERNAME, redirect = CB } = {}) {
   const reg = await call(env, '/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ client_name: 'Claude', redirect_uris: [redirect] }) });
   assert.equal(reg.status, 201);
   const { client_id } = await reg.json();
@@ -34,7 +33,7 @@ async function signIn(env, { passphrase = env.OWNER_PASSWORD, redirect = CB } = 
   const html = await page.text();
   assert.match(html, /Claude/);
   assert.match(html, /claude\.ai/);
-  const res = await call(env, '/authorize', form({ ...q, passphrase, decision: 'allow' }));
+  const res = await call(env, '/authorize', form({ ...q, username, password, decision: 'allow' }));
   return { res, client_id, verifier, redirect };
 }
 
@@ -99,17 +98,18 @@ test('full sign-in, MCP calls, refresh', async () => {
   // a refresh token cannot be used as an access token
   assert.equal((await rpc(env, t.refresh_token, { jsonrpc: '2.0', id: 7, method: 'ping' })).status, 401);
 
-  // changing the passphrase signs everyone out
-  env.OWNER_PASSWORD = 'a completely new passphrase';
+  // a new app-specific password signs everyone out
+  env.ICLOUD_APP_PASSWORD = 'wxyz-wxyz-wxyz-wxyz';
   assert.equal((await rpc(env, fresh.access_token, { jsonrpc: '2.0', id: 8, method: 'ping' })).status, 401);
   const r2 = await call(env, '/token', form({ grant_type: 'refresh_token', refresh_token: fresh.refresh_token, client_id: t.client_id }));
   assert.equal(r2.status, 401);
 });
 
-test('wrong passphrase is refused and limited', async () => {
+test('wrong address or app password is refused and limited', async () => {
   const env = base();
-  for (let i = 0; i < 10; i++) {
-    const { res } = await signIn(env, { passphrase: 'nope' });
+  assert.equal((await signIn(env, { username: 'someone@example.com' })).res.status, 401);
+  for (let i = 0; i < 9; i++) {
+    const { res } = await signIn(env, { password: 'nope' });
     assert.equal(res.status, 401);
   }
   const { res } = await signIn(env);
@@ -134,8 +134,8 @@ test('unknown return addresses cannot register', async () => {
   assert.equal((await call(env2, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://evil.example/cb'] }) })).status, 201);
 });
 
-test('not set up: short or missing passphrase', async () => {
-  const env = { ...base(), OWNER_PASSWORD: 'short' };
+test('not set up: short or missing app password', async () => {
+  const env = { ...base(), ICLOUD_APP_PASSWORD: 'short' };
   assert.equal((await call(env, '/mcp', { method: 'POST', body: '{}' })).status, 503);
   assert.equal((await call(env, '/authorize?client_id=x')).status, 503);
   const home = await (await call(env, '/')).text();
@@ -150,12 +150,12 @@ test('deny goes back to the app with access_denied', async () => {
   assert.equal(new URL(res.headers.get('location')).searchParams.get('error'), 'access_denied');
 });
 
-test('tokens cannot be checked against passphrase guesses without the random KV secret', async () => {
+test('tokens cannot be checked against password guesses without the random KV secret', async () => {
   const a = base();
-  const b = { ...base(), OWNER_PASSWORD: a.OWNER_PASSWORD };
+  const b = { ...base() };
   const reg = (env) => call(env, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [CB] }) }).then((r) => r.json());
   const [ca, cb] = [await reg(a), await reg(b)];
-  // Same passphrase, different random secret: the signatures differ, so the passphrase alone verifies nothing.
+  // Same password, different random secret: the signatures differ, so the password alone verifies nothing.
   assert.notEqual(ca.client_id.split('.')[1], cb.client_id.split('.')[1]);
   assert.ok(a.STATE.m.get('signing-secret:v1').length >= 40);
   // A client registered on one server is unknown to the other.
@@ -188,11 +188,18 @@ test('networks: IPv6 /64 counts as one, and other networks are never locked out'
   const at = (ip) => ({ ...form({}), headers: { 'content-type': 'application/x-www-form-urlencoded', 'cf-connecting-ip': ip } });
   const reg = await (await call(env, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [CB] }) })).json();
   const q = { response_type: 'code', client_id: reg.client_id, redirect_uri: CB, code_challenge: b64url(await sha256('v'.repeat(50))), code_challenge_method: 'S256', state: 's' };
-  const tryFrom = (ip, passphrase) => call(env, '/authorize', { ...at(ip), body: new URLSearchParams({ ...q, passphrase, decision: 'allow' }).toString() });
+  const tryFrom = (ip, password) => call(env, '/authorize', { ...at(ip), body: new URLSearchParams({ ...q, username: env.ICLOUD_USERNAME, password, decision: 'allow' }).toString() });
   // An attacker hopping across one IPv6 /64 is still one network.
   for (let i = 0; i < 10; i++) assert.equal((await tryFrom(`2001:db8:1:2::${i + 1}`, 'nope')).status, 401);
-  assert.equal((await tryFrom('2001:db8:1:2::99', env.OWNER_PASSWORD)).status, 429);
+  assert.equal((await tryFrom('2001:db8:1:2::99', env.ICLOUD_APP_PASSWORD)).status, 429);
   // Many other networks failing does not stop the owner on theirs.
   for (let n = 0; n < 60; n++) await tryFrom(`198.51.100.${n}`, 'nope');
-  assert.equal((await tryFrom('203.0.113.7', env.OWNER_PASSWORD)).status, 302);
+  assert.equal((await tryFrom('203.0.113.7', env.ICLOUD_APP_PASSWORD)).status, 302);
+});
+
+test('the app password works with or without dashes, and the address with or without @icloud.com', async () => {
+  const env = { ...base(), ICLOUD_USERNAME: 'Example.User@iCloud.com' };
+  assert.equal((await signIn(env, { username: 'example.user', password: 'ABCDEFGHIJKLMNOP' })).res.status, 302);
+  assert.equal((await signIn(env, { username: ' example.user@icloud.com ', password: 'abcd efgh ijkl mnop' })).res.status, 302);
+  assert.equal((await signIn(env, { username: 'example.user@gmail.com', password: 'abcd-efgh-ijkl-mnop' })).res.status, 401);
 });

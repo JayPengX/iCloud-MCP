@@ -1,4 +1,4 @@
-import { authorize, checkBearer, CORS, metadata, MIN_PASSWORD, ownerReady, register, resourceMetadata, token } from './oauth.js';
+import { authorize, checkBearer, CORS, metadata, MIN_PASSWORD, ownerPassword, ownerReady, register, resourceMetadata, token } from './oauth.js';
 import { handleMcp, VERSION } from './mcp.js';
 import { homePage } from './pages.js';
 import { json } from './util.js';
@@ -20,7 +20,7 @@ export async function handle(request, env, deps) {
 
   if (path === '/mcp') {
     if (!ownerReady(env)) {
-      return json({ error: `Not set up: the owner needs an OWNER_PASSWORD secret of at least ${MIN_PASSWORD} characters and the STATE KV namespace.` }, 503, CORS);
+      return json({ error: 'Not set up: the owner needs the ICLOUD_USERNAME and ICLOUD_APP_PASSWORD secrets and the STATE KV namespace.' }, 503, CORS);
     }
     const grant = await checkBearer(request, env);
     if (!grant) {
@@ -38,10 +38,9 @@ export async function handle(request, env, deps) {
       origin,
       version: VERSION,
       checks: [
-        [`OWNER_PASSWORD secret (${MIN_PASSWORD}+ characters)`, ownerReady(env)],
         ['ICLOUD_USERNAME secret', !!env.ICLOUD_USERNAME],
-        ['ICLOUD_APP_PASSWORD secret', !!env.ICLOUD_APP_PASSWORD],
-        ['STATE KV namespace (signing secret, wrong-passphrase limits)', !!env.STATE],
+        [`ICLOUD_APP_PASSWORD secret (${MIN_PASSWORD}+ characters)`, ownerPassword(env).length >= MIN_PASSWORD],
+        ['STATE KV namespace (signing secret, wrong-try limits)', !!env.STATE],
       ],
     });
   }
