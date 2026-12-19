@@ -11,6 +11,14 @@ export class DavError extends Error {
   }
 }
 
+// iCloud can hand out weak or unquoted ETags; If-Match needs a strong, quoted one.
+export function strongEtag(e) {
+  if (!e) return null;
+  let s = String(e).trim().replace(/^W\//i, '');
+  if (!s.startsWith('"')) s = `"${s}"`;
+  return s;
+}
+
 export const DAV_NS = 'xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:card="urn:ietf:params:xml:ns:carddav" xmlns:cs="http://calendarserver.org/ns/" xmlns:ic="http://apple.com/ns/ical/"';
 
 export class Dav {
@@ -78,6 +86,41 @@ export class Dav {
     this._home = new URL(href, h.url).toString();
     if (cacheKey) await this.kv.put(cacheKey, this._home, { expirationTtl: 24 * 3600 });
     return this._home;
+  }
+
+  async currentEtag(href) {
+    const r = await this.propfind(href, '<d:getetag/>', 0);
+    return textOf(r.items[0]?.props.getetag) || null;
+  }
+
+  // A PUT or DELETE that must not overwrite a change made elsewhere since we read it.
+  // iCloud's GET ETag doesn't always match the one it checks, so when it refuses, this
+  // reads the object again: if it changed, the write is refused; if it is exactly as we
+  // read it, the write is retried with the stored ETag and, failing that, without one.
+  async conditional(method, href, { body, headers = {}, etag, original }) {
+    const ok = method === 'DELETE' ? [200, 204] : [200, 201, 204];
+    const go = (tag) => this.request(method, href, { body, headers: tag ? { ...headers, 'if-match': tag } : { ...headers }, ok });
+    const refused = (e) => e instanceof DavError && e.status === 412;
+    const changed = () => new DavError('It was changed on another device just now. Read it again and retry.', 412);
+    const first = strongEtag(etag);
+    try {
+      return await go(first);
+    } catch (e) {
+      if (!refused(e)) throw e;
+    }
+    if (original === undefined) throw changed();
+    const now = await this.request('GET', href, { ok: [200] });
+    const norm = (t) => String(t).replace(/\r\n/g, '\n').trim();
+    if (norm(now.text) !== norm(original)) throw changed();
+    const fresh = strongEtag(await this.currentEtag(href).catch(() => null)) || strongEtag(now.etag);
+    if (fresh && fresh !== first) {
+      try {
+        return await go(fresh);
+      } catch (e) {
+        if (!refused(e)) throw e;
+      }
+    }
+    return go(null);
   }
 
   abs(href, from) {

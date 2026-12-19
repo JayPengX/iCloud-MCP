@@ -50,3 +50,14 @@ test('contacts: search, create, update keeps other fields, delete; groups are hi
   await assert.rejects(c.get({ id: 'https://evil.example/a.vcf' }), /not a contact id/);
   await assert.rejects(c.create({ note: 'x' }), /at least a first name/);
 });
+
+test('contact change and delete work with odd iCloud ETags', async () => {
+  for (const etagMode of ['weak', 'stale', 'never']) {
+    const store = new Map();
+    const c = new Contacts(env, { fetch: fakeDav({ kind: 'carddav', store, etagMode }) });
+    const made = await c.create({ first_name: 'Test' });
+    assert.equal((await c.update({ id: made.id, organization: 'X' })).organization, 'X', etagMode);
+    assert.equal((await c.remove({ id: made.id })).deleted, true, etagMode);
+    assert.equal(store.size, 0, etagMode);
+  }
+});

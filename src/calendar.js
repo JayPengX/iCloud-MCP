@@ -1,5 +1,5 @@
 // Calendars and reminders over iCloud CalDAV.
-import { Dav, DavError } from './dav.js';
+import { Dav } from './dav.js';
 import { textOf, findAll } from './xml.js';
 import {
   durationMs, escapeText, exdatesOf, formatInZone, icsDate, icsUtc, occurrences, parseIcs, prop,
@@ -319,19 +319,16 @@ export class Calendars {
     await this.dav.home();
     if (!href.startsWith(this.dav._home)) throw new Error('That id does not belong to this account\'s calendars');
     const r = await this.dav.request('GET', href, { ok: [200] });
-    return { href, etag: r.etag, ics: parseIcs(r.text) };
+    return { href, etag: r.etag, text: r.text, ics: parseIcs(r.text) };
   }
 
-  async put(href, ics, etag, create) {
+  async put(href, ics, etag, create, original) {
     const headers = { 'content-type': 'text/calendar; charset=utf-8' };
-    if (create) headers['if-none-match'] = '*';
-    else if (etag) headers['if-match'] = etag;
-    try {
-      await this.dav.request('PUT', href, { body: serialize(ics), headers, ok: [200, 201, 204] });
-    } catch (e) {
-      if (e instanceof DavError && e.status === 412) throw new Error('It was changed on another device just now. Read it again and retry.');
-      throw e;
+    if (create) {
+      await this.dav.request('PUT', href, { body: serialize(ics), headers: { ...headers, 'if-none-match': '*' }, ok: [200, 201, 204] });
+      return;
     }
+    await this.dav.conditional('PUT', href, { body: serialize(ics), headers, etag, original });
   }
 
   setTimes(ev, args, tz, { isNew }) {
@@ -422,7 +419,7 @@ export class Calendars {
 
   async updateEvent(args) {
     const tz = this.zone(args);
-    const { href, etag, ics } = await this.getObject(args.id);
+    const { href, etag, ics, text } = await this.getObject(args.id);
     const ev = this.master(ics, 'VEVENT');
     this.setText(ev, 'SUMMARY', args.title);
     this.setTimes(ev, args, tz, { isNew: false });
@@ -430,15 +427,14 @@ export class Calendars {
     this.setText(ev, 'DESCRIPTION', args.notes);
     if (args.url !== undefined) setProp(ev, 'URL', args.url === '' ? null : String(args.url));
     this.touch(ev, false);
-    await this.put(href, ics, etag, false);
+    await this.put(href, ics, etag, false, text);
     return { updated: true, id: href, repeats: !!prop(ev, 'RRULE') || undefined, ...this.summary(ev, tz) };
   }
 
   async deleteObject(args, kind) {
-    const { href, etag, ics } = await this.getObject(args.id);
+    const { href, etag, ics, text } = await this.getObject(args.id);
     const comp = this.master(ics, kind);
-    const headers = etag ? { 'if-match': etag } : {};
-    await this.dav.request('DELETE', href, { headers, ok: [200, 204] });
+    await this.dav.conditional('DELETE', href, { etag, original: text });
     return { deleted: true, id: href, title: unescapeText(prop(comp, 'SUMMARY')?.value || '') };
   }
 
@@ -512,7 +508,7 @@ export class Calendars {
 
   async updateReminder(args) {
     const tz = this.zone(args);
-    const { href, etag, ics } = await this.getObject(args.id);
+    const { href, etag, ics, text } = await this.getObject(args.id);
     const t = this.master(ics, 'VTODO');
     this.setText(t, 'SUMMARY', args.title);
     this.setText(t, 'DESCRIPTION', args.notes);
@@ -528,7 +524,7 @@ export class Calendars {
       setProp(t, 'PERCENT-COMPLETE', null);
     }
     this.touch(t, false);
-    await this.put(href, ics, etag, false);
+    await this.put(href, ics, etag, false, text);
     return { updated: true, id: href, title: unescapeText(prop(t, 'SUMMARY')?.value || ''), completed: prop(t, 'STATUS')?.value === 'COMPLETED' };
   }
 }

@@ -2,7 +2,7 @@ import { TOOLS, Session, callTool } from './tools.js';
 import { json } from './util.js';
 import { CORS } from './oauth.js';
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.2.1';
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
 const INSTRUCTIONS =

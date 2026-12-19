@@ -1,7 +1,7 @@
 // A fake iCloud CalDAV/CardDAV server behind a fetch() function.
 const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-export function fakeDav({ kind = 'caldav', store = new Map(), log = [], collections } = {}) {
+export function fakeDav({ kind = 'caldav', store = new Map(), log = [], collections, etagMode = 'normal', beforeWrite } = {}) {
   const host = kind === 'caldav' ? 'https://p01-caldav.icloud.com' : 'https://p01-contacts.icloud.com';
   const entry = kind === 'caldav' ? 'https://caldav.icloud.com' : 'https://contacts.icloud.com';
   const home = kind === 'caldav' ? '/123/calendars/' : '/123/carddavhome/';
@@ -61,17 +61,29 @@ export function fakeDav({ kind = 'caldav', store = new Map(), log = [], collecti
         .map(([href, o]) => ({ href, props: `<getetag>${o.etag}</getetag><X:${tag} xmlns:X="${ns}">${esc(o.data)}</X:${tag}>` }));
       return res(207, ms(items));
     }
-    const obj = store.get(u.pathname);
-    if (method === 'GET') return obj ? res(200, obj.data, { etag: obj.etag }) : res(404);
+    let obj = store.get(u.pathname);
+    if (method === 'PROPFIND' && obj) return res(207, ms([{ href: u.pathname, props: `<getetag>${obj.etag}</getetag>` }]));
+    if (method === 'GET') {
+      if (!obj) return res(404);
+      const shown = etagMode === 'weak' ? `W/${obj.etag}` : etagMode === 'stale' ? '"stale"' : etagMode === 'bare' ? obj.etag.replace(/"/g, '') : obj.etag;
+      return res(200, obj.data, { etag: shown });
+    }
+    if ((method === 'PUT' || method === 'DELETE') && beforeWrite) {
+      beforeWrite(u.pathname, store);
+      obj = store.get(u.pathname);
+    }
+    const ifMatch = init.headers['if-match'];
+    const matchFails = ifMatch && (etagMode === 'never' || !obj || ifMatch !== obj.etag);
     if (method === 'PUT') {
       if (init.headers['if-none-match'] === '*' && obj) return res(412);
-      if (init.headers['if-match'] && (!obj || init.headers['if-match'] !== obj.etag)) return res(412);
+      if (matchFails) return res(412);
       const etag = `"e${etagN++}"`;
       store.set(u.pathname, { data: body, etag });
       return res(obj ? 204 : 201, '', { etag });
     }
     if (method === 'DELETE') {
       if (!obj) return res(404);
+      if (matchFails) return res(412);
       store.delete(u.pathname);
       return res(204);
     }

@@ -97,3 +97,39 @@ test('reminders: list, create, complete; and a clear message when iCloud shares 
   const none = new Calendars(env, { fetch: fakeDav({ collections: [{ href: '/123/calendars/home/', name: 'Home', comps: ['VEVENT'] }] }) });
   await assert.rejects(none.listReminders({}), /newer Reminders app/);
 });
+
+test('change and delete work whatever ETag iCloud hands out, but never overwrite a real change', async () => {
+  for (const etagMode of ['weak', 'stale', 'bare', 'never']) {
+    const store = new Map();
+    const cal = new Calendars(env, { fetch: fakeDav({ store, etagMode }) });
+    const ev = await cal.createEvent({ title: 'test', start: '2026-12-21T12:00' });
+    const up = await cal.updateEvent({ id: ev.id, title: 'test 2' });
+    assert.equal(up.title, 'test 2', etagMode);
+    const r = await cal.createReminder({ title: 'r' });
+    assert.equal((await cal.updateReminder({ id: r.id, completed: true })).completed, true, etagMode);
+    await cal.deleteObject({ id: r.id }, 'VTODO');
+    const del = await cal.deleteObject({ id: ev.id }, 'VEVENT');
+    assert.equal(del.deleted, true, etagMode);
+    assert.equal(store.size, 0, etagMode);
+  }
+  // Changed on the phone between our read and our write: refuse, keep the phone's version.
+  const store = new Map();
+  let bump = false;
+  const cal = new Calendars(env, {
+    fetch: fakeDav({
+      store,
+      beforeWrite: (path, s) => {
+        const o = s.get(path);
+        if (bump && o) s.set(path, { data: o.data.replace('SUMMARY:mine', 'SUMMARY:phone').replace('END:VEVENT', `X-EDIT:${Math.random()}\r\nEND:VEVENT`), etag: `"phone${Math.random()}"` });
+        bump = false;
+      },
+    }),
+  });
+  const ev = await cal.createEvent({ title: 'mine', start: '2026-12-21T12:00' });
+  bump = true;
+  await assert.rejects(cal.updateEvent({ id: ev.id, title: 'overwrite' }), /changed on another device/);
+  assert.match(store.get(new URL(ev.id).pathname).data, /SUMMARY:phone/);
+  bump = true;
+  await assert.rejects(cal.deleteObject({ id: ev.id }, 'VEVENT'), /changed on another device/);
+  assert.equal(store.size, 1);
+});

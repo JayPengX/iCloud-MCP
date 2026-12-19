@@ -246,7 +246,7 @@ export class Contacts {
     const href = this.dav.abs(String(id));
     if (!href.startsWith(book) || !/\.vcf$/i.test(href)) throw new Error('That id is not a contact id from this server');
     const r = await this.dav.request('GET', href, { ok: [200] });
-    return { href, etag: r.etag, card: parseVcard(r.text) };
+    return { href, etag: r.etag, text: r.text, card: parseVcard(r.text) };
   }
 
   async get(args) {
@@ -269,20 +269,15 @@ export class Contacts {
   }
 
   async update(args) {
-    const { href, etag, card } = await this.fetchCard(args.id);
+    const { href, etag, card, text } = await this.fetchCard(args.id);
     const next = applyFields(card, args, false);
-    try {
-      await this.dav.request('PUT', href, { body: serializeCard(next), headers: { 'content-type': 'text/vcard; charset=utf-8', ...(etag ? { 'if-match': etag } : {}) }, ok: [200, 201, 204] });
-    } catch (e) {
-      if (e instanceof DavError && e.status === 412) throw new Error('The contact was changed on another device just now. Read it again and retry.');
-      throw e;
-    }
+    await this.dav.conditional('PUT', href, { body: serializeCard(next), headers: { 'content-type': 'text/vcard; charset=utf-8' }, etag, original: text });
     return { updated: true, ...describeCard(next, href) };
   }
 
   async remove(args) {
-    const { href, etag, card } = await this.fetchCard(args.id);
-    await this.dav.request('DELETE', href, { headers: etag ? { 'if-match': etag } : {}, ok: [200, 204] });
+    const { href, etag, card, text } = await this.fetchCard(args.id);
+    await this.dav.conditional('DELETE', href, { etag, original: text });
     return { deleted: true, id: href, name: describeCard(card, href).name };
   }
 }
