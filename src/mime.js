@@ -170,12 +170,17 @@ function walk(raw, result, depth, inAlternative) {
     return;
   }
   if (type.value.startsWith('multipart/')) return;
-  result.attachments.push({
+  const att = {
+    index: result.attachments.length + 1,
     filename,
     mime_type: type.value || null,
     size: encodedSize(body, encoding),
     inline: disposition.value === 'inline' || undefined,
-  });
+  };
+  // The decoded bytes, read only when asked for (as a binary string).
+  Object.defineProperty(att, 'content', { enumerable: false, get: () => decodeTransfer(body, encoding) });
+  Object.defineProperty(att, 'charset', { enumerable: false, value: type.params.charset });
+  result.attachments.push(att);
 }
 
 function splitMultipart(body, boundary) {

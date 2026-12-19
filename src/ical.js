@@ -147,6 +147,22 @@ export function icsDate(y, m, d) {
   return `${y}${pad(m)}${pad(d)}`;
 }
 
+// A time written the way an existing DTSTART is written (UTC, a TZID zone, floating or a date),
+// as RECURRENCE-ID and EXDATE must match it.
+export function stampLike(dtstart, ms, fallbackTz = 'UTC') {
+  const v = dtstart.value.trim();
+  if (/^\d{8}$/.test(v) || param(dtstart, 'VALUE') === 'DATE') {
+    const t = new Date(ms);
+    return { value: icsDate(t.getUTCFullYear(), t.getUTCMonth() + 1, t.getUTCDate()), params: ';VALUE=DATE' };
+  }
+  if (/Z$/.test(v)) return { value: icsUtc(ms), params: '' };
+  const tzid = param(dtstart, 'TZID');
+  const zone = tzid && validZone(tzid) ? tzid : fallbackTz;
+  const t = new Date(ms + zoneOffset(zone, ms) * 60000);
+  const value = `${t.getUTCFullYear()}${pad(t.getUTCMonth() + 1)}${pad(t.getUTCDate())}T${pad(t.getUTCHours())}${pad(t.getUTCMinutes())}${pad(t.getUTCSeconds())}`;
+  return { value, params: tzid ? `;TZID=${/[;:,]/.test(tzid) ? `"${tzid}"` : tzid}` : '' };
+}
+
 // A DTSTART/DTEND/DUE property -> { ms, allDay, tz }.
 export function readTime(p, fallbackTz = 'UTC') {
   if (!p) return null;

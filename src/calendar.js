@@ -2,7 +2,7 @@
 import { Dav } from './dav.js';
 import { textOf, findAll } from './xml.js';
 import {
-  durationMs, escapeText, exdatesOf, formatInZone, icsDate, icsUtc, occurrences, parseIcs, prop,
+  durationMs, escapeText, exdatesOf, formatInZone, icsDate, icsUtc, occurrences, param, parseIcs, prop, props, stampLike,
   randomUid, readInput, readTime, serialize, setProp, unescapeText, validZone,
 } from './ical.js';
 
@@ -20,7 +20,7 @@ export const CALENDAR_TOOLS = [
     name: 'list_events',
     title: 'List events',
     description:
-      'List calendar events between two times, soonest first, with repeating events expanded into their dates. Defaults to the next 7 days across all calendars. Times are shown in the server\'s time zone unless you pass time_zone.',
+      'List calendar events between two times, soonest first, with repeating events expanded into their dates (each with an occurrence value for changing just that one) and who is invited. Defaults to the next 7 days across all calendars. Times are shown in the server\'s time zone unless you pass time_zone.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -60,7 +60,7 @@ export const CALENDAR_TOOLS = [
   {
     name: 'update_event',
     title: 'Change an event',
-    description: `Change an event's title, times, place, notes or link. For a repeating event this changes every occurrence. ${ACTS}`,
+    description: `Change an event's title, times, place, notes or link. For a repeating event this changes every occurrence, unless you pass occurrence to change just that one. ${ACTS}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -71,6 +71,7 @@ export const CALENDAR_TOOLS = [
         location: { type: 'string', description: 'Empty string removes it.' },
         notes: { type: 'string', description: 'Empty string removes them.' },
         url: { type: 'string', description: 'Empty string removes it.' },
+        occurrence: { type: 'string', description: 'For a repeating event: the occurrence value from list_events, to change only that one.' },
         time_zone: { type: 'string' },
       },
       required: ['id'],
@@ -81,8 +82,17 @@ export const CALENDAR_TOOLS = [
   {
     name: 'delete_event',
     title: 'Delete an event',
-    description: `Delete an event (every occurrence, if it repeats). It cannot be brought back. ${ACTS}`,
-    inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'The event id from list_events.' } }, required: ['id'], additionalProperties: false },
+    description: `Delete an event. For a repeating event this deletes every occurrence, unless you pass occurrence to delete just that one. It cannot be brought back. ${ACTS}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The event id from list_events.' },
+        occurrence: { type: 'string', description: 'For a repeating event: the occurrence value from list_events, to delete only that one.' },
+        time_zone: { type: 'string' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
   },
   {
@@ -156,6 +166,22 @@ const priorityName = (v) => {
   if (!n) return undefined;
   return n <= 4 ? 'high' : n === 5 ? 'medium' : 'low';
 };
+
+// Who is invited and who organised it, read-only (this server never sends invitations).
+function people(ev) {
+  const who = (p) => {
+    const email = String(p.value || '').replace(/^mailto:/i, '').trim() || undefined;
+    const name = param(p, 'CN') || undefined;
+    return { name: name && name !== email ? name : undefined, email };
+  };
+  const org = prop(ev, 'ORGANIZER');
+  const att = props(ev, 'ATTENDEE').slice(0, 50).map((p) => ({
+    ...who(p),
+    status: (param(p, 'PARTSTAT') || '').toLowerCase().replace('needs-action', 'no reply') || undefined,
+    optional: param(p, 'ROLE') === 'OPT-PARTICIPANT' || undefined,
+  }));
+  return { organizer: org ? who(org) : undefined, attendees: att.length ? att : undefined };
+}
 
 export class Calendars {
   constructor(env, deps) {
@@ -287,7 +313,13 @@ export class Calendars {
       }
       for (const ms of starts) {
         if (ms + Math.max(dur, 1) <= fromMs) continue;
-        out.push(this.describe(ev, href, cal, ms, dur, start.allDay, !!rrule || isOverride, tz));
+        const e = this.describe(ev, href, cal, ms, dur, start.allDay, !!rrule || isOverride, tz);
+        if (rrule || isOverride) {
+          const occ = isOverride ? readTime(prop(ev, 'RECURRENCE-ID'), tz) : { ms, allDay: start.allDay };
+          if (occ) e.occurrence = occ.allDay ? new Date(occ.ms).toISOString().slice(0, 10) : formatInZone(occ.ms, tz);
+          if (isOverride) e.changed_occurrence = true;
+        }
+        out.push(e);
       }
     }
     return out;
@@ -310,7 +342,23 @@ export class Calendars {
       url: prop(ev, 'URL')?.value,
       repeats: repeats || undefined,
       status: prop(ev, 'STATUS')?.value?.toLowerCase(),
+      ...people(ev),
     };
+  }
+
+  // Finds one occurrence of a repeating event by the start list_events gave for it.
+  occurrenceAt(ics, value, tz) {
+    const vcal = ics.children.find((c) => c.name === 'VCALENDAR') || ics;
+    const master = this.master(ics, 'VEVENT');
+    const start = readTime(prop(master, 'DTSTART'), tz);
+    const rrule = prop(master, 'RRULE');
+    if (!rrule || !start) throw new Error('That event does not repeat; leave out occurrence');
+    const want = readInput(value, tz);
+    const ms = want.allDay ? Date.UTC(want.y, want.mo - 1, want.d) : want.ms;
+    const override = vcal.children.find((c) => c.name === 'VEVENT' && prop(c, 'RECURRENCE-ID') && readTime(prop(c, 'RECURRENCE-ID'), tz)?.ms === ms);
+    const real = override || occurrences(start, rrule.value, exdatesOf(master, tz), ms - 1, ms + 1, tz).includes(ms);
+    if (!real) throw new Error(`The event has no occurrence starting at ${value}. Use the occurrence value from list_events.`);
+    return { vcal, master, start, ms, override };
   }
 
   async getObject(id) {
@@ -420,7 +468,33 @@ export class Calendars {
   async updateEvent(args) {
     const tz = this.zone(args);
     const { href, etag, ics, text } = await this.getObject(args.id);
-    const ev = this.master(ics, 'VEVENT');
+    let ev = this.master(ics, 'VEVENT');
+    let single;
+    if (args.occurrence) {
+      // Change one occurrence: store it as its own copy, marked with the time it replaces.
+      const o = this.occurrenceAt(ics, args.occurrence, tz);
+      single = o.ms;
+      if (o.override) ev = o.override;
+      else {
+        const masterEnd = readTime(prop(o.master, 'DTEND'), tz);
+        const dur = masterEnd ? masterEnd.ms - o.start.ms : prop(o.master, 'DURATION') ? durationMs(prop(o.master, 'DURATION').value) : o.start.allDay ? 86400000 : 3600000;
+        const skip = new Set(['RRULE', 'RDATE', 'EXDATE', 'EXRULE', 'DTSTART', 'DTEND', 'DURATION', 'RECURRENCE-ID']);
+        ev = {
+          name: 'VEVENT',
+          props: o.master.props.filter((p) => !skip.has(p.name)).map((p) => ({ ...p })),
+          children: o.master.children.map((c) => structuredClone(c)),
+        };
+        const rid = stampLike(prop(o.master, 'DTSTART'), o.ms, tz);
+        ev.props.push({ name: 'RECURRENCE-ID', params: rid.params, value: rid.value });
+        const day = (t) => { const d = new Date(t); return icsDate(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()); };
+        if (o.start.allDay) {
+          ev.props.push({ name: 'DTSTART', params: ';VALUE=DATE', value: day(o.ms) }, { name: 'DTEND', params: ';VALUE=DATE', value: day(o.ms + Math.max(dur, 86400000)) });
+        } else {
+          ev.props.push({ name: 'DTSTART', params: '', value: icsUtc(o.ms) }, { name: 'DTEND', params: '', value: icsUtc(o.ms + dur) });
+        }
+        o.vcal.children.push(ev);
+      }
+    }
     this.setText(ev, 'SUMMARY', args.title);
     this.setTimes(ev, args, tz, { isNew: false });
     this.setText(ev, 'LOCATION', args.location);
@@ -428,10 +502,30 @@ export class Calendars {
     if (args.url !== undefined) setProp(ev, 'URL', args.url === '' ? null : String(args.url));
     this.touch(ev, false);
     await this.put(href, ics, etag, false, text);
-    return { updated: true, id: href, repeats: !!prop(ev, 'RRULE') || undefined, ...this.summary(ev, tz) };
+    return {
+      updated: true,
+      id: href,
+      repeats: !!prop(ev, 'RRULE') || undefined,
+      only_occurrence: single !== undefined ? args.occurrence : undefined,
+      ...this.summary(ev, tz),
+    };
+  }
+
+  // Delete one occurrence of a repeating event; the rest stay.
+  async deleteOccurrence(args) {
+    const tz = this.zone(args);
+    const { href, etag, ics, text } = await this.getObject(args.id);
+    const o = this.occurrenceAt(ics, args.occurrence, tz);
+    if (o.override) o.vcal.children = o.vcal.children.filter((c) => c !== o.override);
+    const ex = stampLike(prop(o.master, 'DTSTART'), o.ms, tz);
+    o.master.props.push({ name: 'EXDATE', params: ex.params, value: ex.value });
+    this.touch(o.master, false);
+    await this.put(href, ics, etag, false, text);
+    return { deleted: true, id: href, only_occurrence: args.occurrence, title: unescapeText(prop(o.master, 'SUMMARY')?.value || '') };
   }
 
   async deleteObject(args, kind) {
+    if (kind === 'VEVENT' && args.occurrence) return this.deleteOccurrence(args);
     const { href, etag, ics, text } = await this.getObject(args.id);
     const comp = this.master(ics, kind);
     await this.dav.conditional('DELETE', href, { etag, original: text });

@@ -126,3 +126,77 @@ test('counting folders survives a folder that never answers', async () => {
   assert.equal(s.total_matches, 2);
   await mail.close();
 });
+
+test('reply all: adds everyone on the original except the owner', async () => {
+  const log = [];
+  const mail = new Mail(env, fakeConnect({ smtp: fakeSmtp(log) }));
+  const r = await mail.send({ body: 'Thanks all', reply_to_uid: 103, reply_all: true });
+  assert.deepEqual(r.to, ['ann@example.com', 'bob@example.com']);
+  assert.deepEqual(r.cc, ['carol@example.com']);
+  assert.equal(r.subject, 'Re: Trip notes');
+  const rcpts = log.filter((l) => typeof l === 'string' && l.startsWith('RCPT TO'));
+  assert.equal(rcpts.length, 3);
+  assert.ok(!rcpts.some((l) => /owner@/.test(l)), 'never mails the owner back');
+  await assert.rejects(mail.send({ body: 'x', reply_all: true, to: ['a@example.com'] }), /reply_all needs reply_to_uid/);
+  await mail.close();
+});
+
+test('forward: attaches the original whole and keeps the note on top', async () => {
+  const log = [];
+  const mail = new Mail(env, fakeConnect({ smtp: fakeSmtp(log) }));
+  const r = await mail.forward({ uid: 103, to: ['dana@example.com'], note: 'FYI' });
+  assert.equal(r.forwarded, true);
+  assert.equal(r.subject, 'Fwd: Trip notes');
+  const data = log.find((l) => l.data).data;
+  assert.match(data, /Content-Type: multipart\/mixed/);
+  assert.match(data, /Content-Type: message\/rfc822/);
+  assert.match(data, /filename="Trip notes\.eml"/);
+  assert.match(data, /Message-ID: <t3@example.com>/, 'original headers travel inside the attachment');
+  await mail.close();
+});
+
+test('save a draft: goes to Drafts with the Draft flag and nothing is sent', async () => {
+  const log = [];
+  const state = { appended: [], sentIds: [] };
+  const mail = new Mail(env, fakeConnect({ smtp: fakeSmtp(log), state, extraBoxes: true }));
+  const r = await mail.saveDraft({ to: ['ming@example.com'], bcc: ['me2@example.com'], subject: 'Plan', body: 'Draft text' });
+  assert.equal(r.saved, true);
+  assert.equal(r.mailbox, 'Drafts');
+  assert.equal(log.length, 0, 'no SMTP traffic');
+  assert.match(state.appended[0], /^APPEND "?Drafts"? \(\\Draft \\Seen\)/);
+  const empty = await mail.saveDraft({ body: 'Just notes' });
+  assert.equal(empty.saved, true, 'recipients are optional for a draft');
+  await mail.close();
+});
+
+test('search every folder: skips trash, labels each hit with its folder', async () => {
+  const log = [];
+  const mail = new Mail(env, fakeConnect({ log, extraBoxes: true }));
+  const r = await mail.search({ mailbox: 'all', limit: 5 });
+  assert.equal(r.mailbox, 'all');
+  assert.ok(!r.searched.includes('Deleted Messages'));
+  assert.ok(r.searched.includes('學校') && r.searched.includes('Drafts'));
+  assert.ok(r.messages.every((m) => m.mailbox));
+  assert.ok(r.messages.length <= 5);
+  for (let i = 1; i < r.messages.length; i++) assert.ok(r.messages[i - 1].date >= r.messages[i].date, 'newest first');
+  const withTrash = await mail.search({ mailbox: 'all', include_trash: true });
+  assert.ok(withTrash.searched.includes('Deleted Messages'));
+  await mail.close();
+});
+
+test('attachments: text decoded from its charset, pictures as images, others as files', async () => {
+  const mail = new Mail(env, fakeConnect());
+  const msg = await mail.read({ uid: 103 });
+  assert.deepEqual(msg.attachments.map((a) => a.index), [1, 2]);
+  const csv = await mail.attachment({ uid: 103, index: 1 });
+  assert.equal(csv.text, '中文');
+  const png = await mail.attachment({ uid: 103, index: 2 });
+  assert.equal(png.__content[0].type, 'image');
+  assert.equal(png.__content[0].mimeType, 'image/png');
+  assert.equal(png.__content[0].data, 'iVBORw0KGgo=');
+  const pdf = await mail.attachment({ uid: 102, index: 1 });
+  assert.equal(pdf.__content[0].type, 'resource');
+  assert.equal(pdf.__content[0].resource.blob, 'JVBERi0xLjQK');
+  await assert.rejects(mail.attachment({ uid: 103, index: 9 }), /attachments 1 to 2/);
+  await mail.close();
+});

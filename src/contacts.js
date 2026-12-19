@@ -33,9 +33,20 @@ export const CONTACT_TOOLS = [
     description: 'Find iCloud contacts whose name, email, phone or company contains the text. With no text it lists contacts alphabetically.',
     inputSchema: {
       type: 'object',
-      properties: { query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Default 25.' } },
+      properties: {
+        query: { type: 'string' },
+        group: { type: 'string', description: 'Only contacts in this group (name or id from list_contact_groups).' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Default 25.' },
+      },
       additionalProperties: false,
     },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  },
+  {
+    name: 'list_contact_groups',
+    title: 'List contact groups',
+    description: 'List the groups in iCloud Contacts (like Family or Class) and how many contacts each holds.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
   {
@@ -66,9 +77,28 @@ export const CONTACT_TOOLS = [
     inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
   },
+  {
+    name: 'change_contact_group',
+    title: 'Add to or remove from a group',
+    description: `Add contacts to a group or take them out of it. The contacts themselves are not changed or deleted. ${ACTS}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group: { type: 'string', description: 'Group name or id from list_contact_groups.' },
+        add: { type: 'array', items: { type: 'string' }, maxItems: 100, description: 'Contact ids to add.' },
+        remove: { type: 'array', items: { type: 'string' }, maxItems: 100, description: 'Contact ids to take out.' },
+      },
+      required: ['group'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
 ];
 
 // ---------- vCard ----------
+
+const isGroup = (card) => card.some((p) => p.name === 'X-ADDRESSBOOKSERVER-KIND' && /group/i.test(p.value));
+const cardUid = (card) => card.find((p) => p.name === 'UID')?.value?.trim();
 
 export function parseVcard(text) {
   const lines = String(text).replace(/\r?\n[ \t]/g, '').split(/\r?\n/);
@@ -198,6 +228,59 @@ export class Contacts {
   }
 
   async allCards() {
+    return (await this.everyCard()).filter((c) => !isGroup(c.card));
+  }
+
+  async groups() {
+    const all = await this.everyCard();
+    const uidOf = new Map(all.filter((c) => !isGroup(c.card)).map((c) => [cardUid(c.card), c]));
+    return all.filter((c) => isGroup(c.card)).map((g) => {
+      const members = g.card.filter((p) => p.name === 'X-ADDRESSBOOKSERVER-MEMBER').map((p) => p.value.replace(/^urn:uuid:/i, ''));
+      return { id: g.id, name: describeCard(g.card, g.id).name, members: members.map((u) => uidOf.get(u)).filter(Boolean) };
+    });
+  }
+
+  async findGroup(nameOrId) {
+    const want = String(nameOrId || '').trim();
+    const groups = await this.groups();
+    const g = groups.find((x) => x.id === want || this.dav.abs(want) === x.id) || groups.find((x) => x.name === want) || groups.find((x) => x.name.toLowerCase() === want.toLowerCase());
+    if (!g) throw new Error(`No contact group "${want}". Groups: ${groups.map((x) => x.name).join(', ') || 'none'}`);
+    return g;
+  }
+
+  async listGroups() {
+    const groups = await this.groups();
+    return { groups: groups.map((g) => ({ id: g.id, name: g.name, contacts: g.members.length })).sort((a, b) => a.name.localeCompare(b.name)) };
+  }
+
+  async changeGroup(args) {
+    const g = await this.findGroup(args.group);
+    const { href, etag, card, text } = await this.fetchCard(g.id);
+    const uidsFor = async (ids) => {
+      const out = [];
+      for (const id of ids || []) out.push(cardUid((await this.fetchCard(id)).card));
+      return out;
+    };
+    const add = await uidsFor(args.add);
+    const remove = new Set(await uidsFor(args.remove));
+    if (!add.length && !remove.size) throw new Error('Give contact ids to add or remove');
+    const have = new Set(card.filter((p) => p.name === 'X-ADDRESSBOOKSERVER-MEMBER').map((p) => p.value.replace(/^urn:uuid:/i, '')));
+    let next = card.filter((p) => !(p.name === 'X-ADDRESSBOOKSERVER-MEMBER' && remove.has(p.value.replace(/^urn:uuid:/i, ''))));
+    let added = 0;
+    for (const u of add) {
+      if (have.has(u) || remove.has(u)) continue;
+      next.push({ group: null, name: 'X-ADDRESSBOOKSERVER-MEMBER', params: '', value: `urn:uuid:${u}` });
+      have.add(u);
+      added++;
+    }
+    const removed = card.length - (next.length - added);
+    await this.dav.conditional('PUT', href, { body: serializeCard(next), headers: { 'content-type': 'text/vcard; charset=utf-8' }, etag, original: text });
+    this._every = null;
+    return { group: g.name, added, removed, contacts: next.filter((p) => p.name === 'X-ADDRESSBOOKSERVER-MEMBER').length };
+  }
+
+  async everyCard() {
+    if (this._every) return this._every;
     const book = await this.book();
     const body = '<card:addressbook-query xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><card:address-data/></d:prop></card:addressbook-query>';
     let items;
@@ -217,16 +300,21 @@ export class Contacts {
         items.push(...(await this.dav.report(book, mg, 1)).items);
       }
     }
-    return items
-      .map((i) => ({ id: this.dav.abs(i.href, book), card: parseVcard(textOf(i.props['address-data'])) }))
-      .filter((c) => c.card.length && !c.card.some((p) => p.name === 'X-ADDRESSBOOKSERVER-KIND' && /group/i.test(p.value)));
+    this._every = items.map((i) => ({ id: this.dav.abs(i.href, book), card: parseVcard(textOf(i.props['address-data'])) })).filter((c) => c.card.length);
+    return this._every;
   }
 
   async search(args = {}) {
     const q = String(args.query || '').trim().toLowerCase();
     // Leading zeros are dropped so 0912… also finds +886 912….
     const digits = q.replace(/\D/g, '').replace(/^0+/, '');
-    const all = (await this.allCards()).map((c) => describeCard(c.card, c.id));
+    let cards = await this.allCards();
+    if (args.group) {
+      const g = await this.findGroup(args.group);
+      const ids = new Set(g.members.map((m) => m.id));
+      cards = cards.filter((c) => ids.has(c.id));
+    }
+    const all = cards.map((c) => describeCard(c.card, c.id));
     const hits = all.filter((c) => {
       if (!q) return true;
       const hay = [c.name, c.nickname, c.organization, ...c.emails.map((e) => e.value)].filter(Boolean).join('\n').toLowerCase();
@@ -265,6 +353,7 @@ export class Contacts {
     card = applyFields(card, args, true);
     const href = new URL(`${uid}.vcf`, await this.book()).toString();
     await this.dav.request('PUT', href, { body: serializeCard(card), headers: { 'content-type': 'text/vcard; charset=utf-8', 'if-none-match': '*' }, ok: [200, 201, 204] });
+    this._every = null;
     return { created: true, ...describeCard(card, href) };
   }
 
@@ -272,12 +361,14 @@ export class Contacts {
     const { href, etag, card, text } = await this.fetchCard(args.id);
     const next = applyFields(card, args, false);
     await this.dav.conditional('PUT', href, { body: serializeCard(next), headers: { 'content-type': 'text/vcard; charset=utf-8' }, etag, original: text });
+    this._every = null;
     return { updated: true, ...describeCard(next, href) };
   }
 
   async remove(args) {
     const { href, etag, card, text } = await this.fetchCard(args.id);
     await this.dav.conditional('DELETE', href, { etag, original: text });
+    this._every = null;
     return { deleted: true, id: href, name: describeCard(card, href).name };
   }
 }
@@ -294,6 +385,10 @@ export async function callContactTool(c, name, args) {
       return c.update(args);
     case 'delete_contact':
       return c.remove(args);
+    case 'list_contact_groups':
+      return c.listGroups();
+    case 'change_contact_group':
+      return c.changeGroup(args);
     default:
       return undefined;
   }

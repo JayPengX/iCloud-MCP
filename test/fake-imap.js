@@ -18,9 +18,16 @@ export const MESSAGES = {
       'From: Shop <news@shop.example>\r\nTo: owner@example.com\r\nSubject: Sale\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="b1"\r\n\r\n--b1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><style>p{}</style><p>Hello &amp; welcome</p><a href="https://shop.example/x">Shop now</a></html>\r\n--b1\r\nContent-Type: application/pdf; name="bill.pdf"\r\nContent-Disposition: attachment; filename="bill.pdf"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b1--\r\n',
     env: '(NIL {4}\r\nSale (("Shop" NIL "news" "shop.example")) NIL NIL ((NIL NIL "owner" "example.com")) NIL NIL NIL NIL)',
   },
+  103: {
+    flags: '(\\Seen)',
+    date: '19-Dec-2026 08:00:00 +0800',
+    raw:
+      'From: Ann <ann@example.com>\r\nTo: owner@icloud.com, Bob <bob@example.com>\r\nCc: carol@example.com, Owner <owner@example.com>\r\nSubject: Trip notes\r\nMessage-ID: <t3@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="zz"\r\n\r\n--zz\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSee attached.\r\n--zz\r\nContent-Type: text/csv; charset=big5; name="list.csv"\r\nContent-Disposition: attachment; filename="list.csv"\r\nContent-Transfer-Encoding: base64\r\n\r\npKSk5Q==\r\n--zz\r\nContent-Type: image/png; name="map.png"\r\nContent-Disposition: attachment; filename="map.png"\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--zz--\r\n',
+    env: '(NIL "Trip notes" (("Ann" NIL "ann" "example.com")) (("Ann" NIL "ann" "example.com")) NIL ((NIL NIL "owner" "icloud.com")("Bob" NIL "bob" "example.com")) ((NIL NIL "carol" "example.com")("Owner" NIL "owner" "example.com")) NIL NIL "<t3@example.com>")',
+  },
 };
 
-export function fakeConnect({ password = 'abcd-efgh-ijkl-mnop', literalPlus = true, log = [], hangStatus = null, smtp = null, state = { appended: [], sentIds: [] } } = {}) {
+export function fakeConnect({ password = 'abcd-efgh-ijkl-mnop', literalPlus = true, log = [], hangStatus = null, smtp = null, extraBoxes = false, state = { appended: [], sentIds: [] } } = {}) {
   return function connect(addr, opts) {
     if (smtp && addr.port === 587) return smtp(addr, opts);
     let push;
@@ -52,6 +59,10 @@ export function fakeConnect({ password = 'abcd-efgh-ijkl-mnop', literalPlus = tr
         send('* LIST (\\HasNoChildren \\Sent) "/" "Sent Messages"\r\n');
         send('* LIST (\\HasNoChildren) "/" "&W3hoIQ-"\r\n');
         send('* LIST (\\Noselect \\HasChildren) "/" "Parent"\r\n');
+        if (extraBoxes) {
+          send('* LIST (\\HasNoChildren \\Drafts) "/" "Drafts"\r\n');
+          send('* LIST (\\HasNoChildren \\Trash) "/" "Deleted Messages"\r\n');
+        }
         return ok();
       }
       if (/^STATUS /i.test(verb)) {

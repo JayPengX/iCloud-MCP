@@ -61,3 +61,27 @@ test('contact change and delete work with odd iCloud ETags', async () => {
     assert.equal(store.size, 0, etagMode);
   }
 });
+
+test('contact groups: list with counts, filter search, add and remove members', async () => {
+  const store = new Map();
+  const card = (uid, fn) => ({ etag: `"${uid}"`, data: `BEGIN:VCARD\r\nVERSION:3.0\r\nUID:${uid}\r\nFN:${fn}\r\nEND:VCARD\r\n` });
+  store.set('/123/carddavhome/card/a.vcf', card('A-1', 'Amy Chen'));
+  store.set('/123/carddavhome/card/b.vcf', card('B-2', 'Ben Lin'));
+  store.set('/123/carddavhome/card/c.vcf', card('C-3', 'Cara Wu'));
+  store.set('/123/carddavhome/card/g.vcf', {
+    etag: '"g"',
+    data: 'BEGIN:VCARD\r\nVERSION:3.0\r\nUID:g\r\nFN:班聯會\r\nN:班聯會;;;;\r\nX-ADDRESSBOOKSERVER-KIND:group\r\nX-ADDRESSBOOKSERVER-MEMBER:urn:uuid:A-1\r\nX-ADDRESSBOOKSERVER-MEMBER:urn:uuid:B-2\r\nX-ADDRESSBOOKSERVER-MEMBER:urn:uuid:gone\r\nEND:VCARD\r\n',
+  });
+  const c = new Contacts(env, { fetch: fakeDav({ kind: 'carddav', store }) });
+  const base = 'https://p01-contacts.icloud.com/123/carddavhome/card/';
+  assert.deepEqual((await c.listGroups()).groups, [{ id: `${base}g.vcf`, name: '班聯會', contacts: 2 }]);
+  assert.deepEqual((await c.search({ group: '班聯會' })).contacts.map((x) => x.name), ['Amy Chen', 'Ben Lin']);
+  assert.deepEqual((await c.search({ group: '班聯會', query: 'ben' })).contacts.map((x) => x.name), ['Ben Lin']);
+
+  const r = await c.changeGroup({ group: '班聯會', add: [`${base}c.vcf`, `${base}a.vcf`], remove: [`${base}b.vcf`] });
+  assert.deepEqual([r.added, r.removed], [1, 1]);
+  assert.deepEqual((await c.search({ group: `${base}g.vcf` })).contacts.map((x) => x.name), ['Amy Chen', 'Cara Wu']);
+  assert.ok(store.has('/123/carddavhome/card/b.vcf'), 'the contact itself stays');
+  assert.match(store.get('/123/carddavhome/card/g.vcf').data, /X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:gone/, 'unknown members are left alone');
+  await assert.rejects(c.search({ group: 'Nope' }), /No contact group "Nope". Groups: 班聯會/);
+});

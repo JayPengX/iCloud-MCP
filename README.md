@@ -12,10 +12,10 @@ Everything below works with an Apple **app-specific password**, which is all thi
 
 | Area | Read | Change |
 | --- | --- | --- |
-| **Mail** (IMAP, SMTP) | `list_mailboxes`, `search_messages`, `read_message` | `send_message` (new mail or a threaded reply), `mark_messages` (read, unread, flagged), `move_messages` (archive, trash, any folder) |
-| **Calendars** (CalDAV) | `list_calendars`, `list_events` (repeating events expanded) | `create_event`, `update_event`, `delete_event` |
+| **Mail** (IMAP, SMTP) | `list_mailboxes` (with unread counts), `search_messages` (one folder or every folder), `read_message`, `get_attachment` (text, pictures, PDFs and other files up to 5 MB) | `send_message` (new mail, a threaded reply, or reply all; cc and bcc), `forward_message` (with its attachments), `save_draft`, `mark_messages` (read, unread, flagged), `move_messages` (archive, trash, any folder) |
+| **Calendars** (CalDAV) | `list_calendars`, `list_events` (repeating events expanded; organizer and invitees shown) | `create_event`, `update_event`, `delete_event` (a whole series or just one occurrence) |
 | **Reminders** (CalDAV) | `list_reminders` | `create_reminder`, `update_reminder` (including marking done), `delete_reminder` |
-| **Contacts** (CardDAV) | `search_contacts`, `get_contact` | `create_contact`, `update_contact`, `delete_contact` |
+| **Contacts** (CardDAV) | `search_contacts` (optionally within a group), `get_contact`, `list_contact_groups` | `create_contact`, `update_contact`, `delete_contact`, `change_contact_group` (add to or remove from a group) |
 
 Reading mail never marks it as read. Tools that send, change or delete are marked as such, so apps like Claude ask you before using them. Set `READ_ONLY=true` to hide them completely.
 
@@ -121,7 +121,8 @@ Other MCP apps work the same way: give them the `/mcp` address and sign in the s
 - `src/mcp.js`: the MCP endpoint (Streamable HTTP, JSON responses, no sessions).
 - `src/imap.js`, `src/smtp.js`: small IMAP and SMTP clients over Cloudflare's TCP sockets (`cloudflare:sockets`). Reading uses `EXAMINE` and `BODY.PEEK`, so it never marks mail as read. Sent mail is kept in Sent Messages.
 - `src/dav.js`, `src/calendar.js`, `src/contacts.js`: CalDAV and CardDAV over `fetch`, with iCalendar and vCard reading and writing (`src/ical.js`), time zones through `Intl`, and repeating events expanded.
-- `src/mime.js`: reads message text, HTML and attachment names, including Chinese and other non-English mail (UTF-8, Big5 and other character sets).
+- `src/mime.js`: reads message text, HTML and attachments, including Chinese and other non-English mail (UTF-8, Big5 and other character sets).
+- `src/pages.js`: the sign-in page. It uses system fonts, inline CSS and inline images only, so opening it loads nothing from any other site.
 - `scripts/check-config.mjs`: runs before every `wrangler deploy` and `wrangler dev` (and in the tests) and stops if a secret was written into `wrangler.toml` as a plain-text variable.
 
 No npm packages are used at run time.
@@ -134,8 +135,10 @@ npm run dev     # runs it locally; put test secrets in .dev.vars (see .dev.vars.
 ## Good to know
 
 - Messages larger than 10 MB are read from their first 2 MB only; the reply says so.
-- Attachments are listed (name, type, size) but not downloaded, and `send_message` sends plain text without attachments.
-- Changing a repeating event changes every occurrence.
+- `send_message` and `save_draft` write plain text. Forwarding attaches the original email whole, so its attachments go along.
+- `get_attachment` passes on files up to 5 MB; text files of any size come back as text.
+- To change or delete one occurrence of a repeating event, pass the `occurrence` value that `list_events` gives for it; without it, the whole series changes.
+- Invitees are shown but never emailed: this server doesn't send calendar invitations.
 - Email, events and contacts are written by other people. A message could contain text that tries to give your AI instructions, so the server tells the AI to treat that content as information only. Keep that in mind when you let an AI act on what it reads.
 - Cloudflare's free Workers plan is enough for personal use.
 
@@ -149,7 +152,7 @@ MIT
 
 讓你的 AI 助理（Claude 或任何支援遠端 MCP 連接器的 App）使用你的 **iCloud 郵件、行事曆、提醒事項和聯絡人**。伺服器架在你自己的免費 Cloudflare 帳號上，Apple 密碼只存在你的 Cloudflare 密鑰裡，不會交給任何人，包括這個專案的作者。
 
-**功能：** 郵件可以搜尋、閱讀、寄信（也能回覆並串在原本的對話裡）、標記已讀或旗標、移到其他資料夾或垃圾桶；行事曆可以列出（重複事件會展開）、新增、修改、刪除活動；提醒事項和聯絡人也都能讀取和修改。讀信不會把信標成已讀。會寄出、修改或刪除東西的工具都有標示，Claude 用之前會先問你；設定 `READ_ONLY=true` 可以只留下讀取的工具。
+**功能：** 郵件可以在單一或全部資料夾搜尋、閱讀、打開附件（文字、圖片、PDF）、寄信（回覆、全部回覆、副本和密件副本）、轉寄、存成草稿、標記已讀或旗標、移到其他資料夾或垃圾桶；行事曆可以列出（重複活動會展開，也會顯示邀請的人）、新增、修改、刪除活動，重複活動可以只改或只刪其中一次；提醒事項和聯絡人也都能讀取和修改，聯絡人還能用群組篩選、加入或移出群組。讀信不會把信標成已讀。會寄出、修改或刪除東西的工具都有標示，Claude 用之前會先問你；設定 `READ_ONLY=true` 可以只留下讀取的工具。
 
 **做不到的：** 新版「提醒事項」App（iOS 13 之後升級過的清單）Apple 不透過 CalDAV 分享，所以通常讀不到；「備忘錄」、iCloud 雲碟、照片、尋找、訊息都不支援 App 專用密碼。
 

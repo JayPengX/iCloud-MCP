@@ -133,3 +133,50 @@ test('change and delete work whatever ETag iCloud hands out, but never overwrite
   await assert.rejects(cal.deleteObject({ id: ev.id }, 'VEVENT'), /changed on another device/);
   assert.equal(store.size, 1);
 });
+
+test('one occurrence of a repeating event: change it, delete another, invitees shown', async () => {
+  const store = new Map();
+  store.set('/123/calendars/home/class.ics', {
+    etag: '"x1"',
+    data:
+      'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:class\r\nDTSTART;TZID=Asia/Taipei:20261214T080000\r\nDTEND;TZID=Asia/Taipei:20261214T085000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\nSUMMARY:英文課\r\n' +
+      'ORGANIZER;CN=Ms Lin:mailto:lin@school.example\r\nATTENDEE;CN=Ms Lin;PARTSTAT=ACCEPTED:mailto:lin@school.example\r\nATTENDEE;PARTSTAT=NEEDS-ACTION;ROLE=OPT-PARTICIPANT:mailto:owner@example.com\r\n' +
+      'BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n',
+  });
+  const cal = new Calendars(env, { fetch: fakeDav({ store }) });
+  const id = 'https://p01-caldav.icloud.com/123/calendars/home/class.ics';
+  let ev = await cal.listEvents({ start: '2026-12-20', end: '2027-01-12' });
+  assert.deepEqual(ev.events.map((e) => e.occurrence), ['2026-12-21T08:00:00+08:00', '2026-12-28T08:00:00+08:00', '2027-01-04T08:00:00+08:00', '2027-01-11T08:00:00+08:00']);
+  assert.deepEqual(ev.events[0].organizer, { name: 'Ms Lin', email: 'lin@school.example' });
+  assert.deepEqual(ev.events[0].attendees, [
+    { name: 'Ms Lin', email: 'lin@school.example', status: 'accepted', optional: undefined },
+    { name: undefined, email: 'owner@example.com', status: 'no reply', optional: true },
+  ]);
+
+  const up = await cal.updateEvent({ id, occurrence: '2026-12-28T08:00:00+08:00', start: '2026-12-28T10:00', title: '英文課 (補課)' });
+  assert.equal(up.only_occurrence, '2026-12-28T08:00:00+08:00');
+  assert.equal(up.start, '2026-12-28T10:00:00+08:00');
+  assert.equal(up.end, '2026-12-28T10:50:00+08:00', 'keeps the length');
+  const saved = store.get('/123/calendars/home/class.ics').data;
+  assert.match(saved, /RECURRENCE-ID;TZID=Asia\/Taipei:20261228T080000/);
+  assert.equal((saved.match(/BEGIN:VALARM/g) || []).length, 2, 'the copy keeps its alert');
+
+  const del = await cal.deleteObject({ id, occurrence: '2027-01-04T08:00:00+08:00' }, 'VEVENT');
+  assert.equal(del.only_occurrence, '2027-01-04T08:00:00+08:00');
+  assert.match(store.get('/123/calendars/home/class.ics').data, /EXDATE;TZID=Asia\/Taipei:20270104T080000/);
+
+  ev = await cal.listEvents({ start: '2026-12-20', end: '2027-01-12' });
+  assert.deepEqual(ev.events.map((e) => [e.title, e.start, e.changed_occurrence]), [
+    ['英文課', '2026-12-21T08:00:00+08:00', undefined],
+    ['英文課 (補課)', '2026-12-28T10:00:00+08:00', true],
+    ['英文課', '2027-01-11T08:00:00+08:00', undefined],
+  ]);
+  // Changing the changed one again edits the same copy, found by its occurrence.
+  await cal.updateEvent({ id, occurrence: '2026-12-28T08:00:00+08:00', location: '圖書館' });
+  assert.equal((store.get('/123/calendars/home/class.ics').data.match(/RECURRENCE-ID/g) || []).length, 1);
+  // Deleting the changed occurrence removes its copy too.
+  await cal.deleteObject({ id, occurrence: '2026-12-28T08:00:00+08:00' }, 'VEVENT');
+  ev = await cal.listEvents({ start: '2026-12-20', end: '2027-01-12' });
+  assert.deepEqual(ev.events.map((e) => e.start), ['2026-12-21T08:00:00+08:00', '2027-01-11T08:00:00+08:00']);
+  await assert.rejects(cal.updateEvent({ id, occurrence: '2026-12-22T08:00', title: 'x' }), /no occurrence starting/);
+});

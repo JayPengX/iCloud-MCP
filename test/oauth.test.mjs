@@ -141,7 +141,7 @@ test('not set up: short or missing app password', async () => {
   assert.equal((await call(env, '/mcp', { method: 'POST', body: '{}' })).status, 503);
   assert.equal((await call(env, '/authorize?client_id=x')).status, 503);
   const home = await (await call(env, '/')).text();
-  assert.match(home, /✗/);
+  assert.match(home, /aria-label="missing"/);
 });
 
 test('deny goes back to the app with access_denied', async () => {
@@ -214,4 +214,29 @@ test('READ_ONLY hides and refuses every tool that changes the account', async ()
   assert.ok(list.result.tools.every((x) => x.annotations.readOnlyHint));
   const r = await (await rpc(env, t.access_token, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'send_message', arguments: { to: ['a@example.com'], body: 'x' } } })).json();
   assert.equal(r.error.code, -32602);
+});
+
+test('a tool can return a picture beside its JSON', async () => {
+  const env = base();
+  const t = await tokens(env);
+  const r = await (await rpc(env, t.access_token, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_attachment', arguments: { uid: 103, index: 2 } } })).json();
+  assert.equal(r.result.content[0].type, 'text');
+  assert.equal(r.result.content[1].type, 'image');
+  assert.equal(r.result.structuredContent.filename, 'map.png');
+  assert.equal(r.result.structuredContent.__content, undefined);
+});
+
+test('the sign-in page loads nothing from elsewhere and labels its fields', async () => {
+  const env = base();
+  const reg = await (await call(env, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [CB], client_name: 'Claude' }) })).json();
+  const q = new URLSearchParams({ response_type: 'code', client_id: reg.client_id, redirect_uri: CB, code_challenge: b64url(await sha256('v'.repeat(50))), code_challenge_method: 'S256' });
+  const res = await call(env, `/authorize?${q}`);
+  const html = await res.text();
+  assert.match(res.headers.get('content-security-policy'), /default-src 'none'/);
+  assert.doesNotMatch(html, /<script|<link|src="http|url\(http|@import/i);
+  assert.match(html, /<span>iCloud address<\/span>/);
+  assert.match(html, /<span>App-specific password<\/span>/);
+  assert.match(html, /account\.apple\.com/);
+  assert.match(html, /github\.com\/JayPengX\/iCloud-MCP/);
+  assert.ok(html.indexOf('value="allow"') < html.indexOf('value="deny"'), 'Enter means Allow');
 });

@@ -159,5 +159,5 @@ export async function parseMessage(rawBinary) {
     body = htmlToText(parsed.html);
     format = 'html converted to text';
   }
-  return { body, format, attachments: parsed.attachments, hasHtml: !!parsed.html };
+  return { body, format, attachments: parsed.attachments, hasHtml: !!parsed.html, html: parsed.html };
 }

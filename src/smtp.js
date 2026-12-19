@@ -80,7 +80,7 @@ export async function sendSmtp({ connect, host = 'smtp.mail.me.com', port = 587,
     }
     await rd.send('DATA\r\n');
     await expect(rd, [354], 'the message');
-    await rd.send(data);
+    await rd.send(dotStuff(data));
     await rd.send('\r\n.\r\n');
     const done = await expect(rd, [250], 'the message');
     try {
@@ -92,6 +92,18 @@ export async function sendSmtp({ connect, host = 'smtp.mail.me.com', port = 587,
       await socket.close();
     } catch {}
   }
+}
+
+// SMTP ends a message with a line holding only "."; double any line that starts with one.
+export function dotStuff(bytes) {
+  const out = [];
+  let lineStart = true;
+  for (const b of bytes) {
+    if (lineStart && b === 0x2e) out.push(0x2e);
+    out.push(b);
+    lineStart = b === 0x0a;
+  }
+  return new Uint8Array(out);
 }
 
 // ---------- building a message ----------
@@ -129,23 +141,44 @@ function rfc2822Date(d = new Date()) {
   return d.toUTCString().replace('GMT', '+0000');
 }
 
-export function buildMessage({ from, fromName, to, cc, subject, body, inReplyTo, references, messageId }) {
+export function buildMessage({ from, fromName, to, cc, bcc, subject, body, inReplyTo, references, messageId, attachRfc822, attachName }) {
   const headers = [
     `Date: ${rfc2822Date()}`,
     `From: ${fromName ? `${encodeWord(fromName)} <${from}>` : from}`,
     to.length ? `To: ${to.join(', ')}` : 'To: undisclosed-recipients:;',
-    cc.length ? `Cc: ${cc.join(', ')}` : null,
+    cc?.length ? `Cc: ${cc.join(', ')}` : null,
+    // Only drafts keep Bcc in the message; sent mail never shows it.
+    bcc?.length ? `Bcc: ${bcc.join(', ')}` : null,
     `Subject: ${encodeWord(String(subject || '').replace(/[\r\n]+/g, ' '))}`,
     `Message-ID: ${messageId}`,
     inReplyTo ? `In-Reply-To: ${inReplyTo}` : null,
     references ? `References: ${references}` : null,
     'MIME-Version: 1.0',
-    'Content-Type: text/plain; charset=utf-8',
-    'Content-Transfer-Encoding: base64',
     'X-Mailer: icloud-mcp',
   ].filter(Boolean);
-  const text = String(body || '').replace(/\r?\n/g, '\r\n');
-  return te.encode(headers.join('\r\n') + '\r\n\r\n' + b64Lines(te.encode(text)) + '\r\n');
+  const text = b64Lines(te.encode(String(body || '').replace(/\r?\n/g, '\r\n')));
+  if (!attachRfc822) {
+    headers.push('Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: base64');
+    return te.encode(headers.join('\r\n') + '\r\n\r\n' + text + '\r\n');
+  }
+  const boundary = `=_icloud_mcp_${Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => b.toString(16).padStart(2, '0')).join('')}`;
+  headers.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
+  const original = String(attachRfc822).replace(/\r?\n/g, '\r\n');
+  const head =
+    headers.join('\r\n') +
+    `\r\n\r\n--${boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${text}\r\n` +
+    `--${boundary}\r\nContent-Type: message/rfc822; name="${encodeWord(attachName || 'message.eml')}"\r\nContent-Disposition: attachment; filename="${encodeWord(attachName || 'message.eml')}"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n`;
+  const tail = `\r\n--${boundary}--\r\n`;
+  // The original is a binary string (one char per byte); keep its bytes as they are.
+  const orig = new Uint8Array(original.length);
+  for (let i = 0; i < original.length; i++) orig[i] = original.charCodeAt(i) & 0xff;
+  const a = te.encode(head);
+  const b = te.encode(tail);
+  const out = new Uint8Array(a.length + orig.length + b.length);
+  out.set(a, 0);
+  out.set(orig, a.length);
+  out.set(b, a.length + orig.length);
+  return out;
 }
 
 export function newMessageId(from) {
