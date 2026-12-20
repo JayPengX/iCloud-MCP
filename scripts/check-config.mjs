@@ -3,7 +3,7 @@
 // run time (both arrive as strings), so this check runs before every deploy instead.
 import { existsSync, readFileSync } from 'node:fs';
 
-export const SECRET_NAMES = ['ICLOUD_USERNAME', 'ICLOUD_APP_PASSWORD', 'TOKEN_SECRET'];
+export const SECRET_NAMES = ['ICLOUD_USERNAME', 'ICLOUD_APP_PASSWORD', 'TOKEN_SECRET', 'API_TOKEN'];
 
 // Returns the secret names found in [vars] (or [env.*.vars]) of a wrangler.toml text,
 // or in "vars" of a wrangler.json(c) text.

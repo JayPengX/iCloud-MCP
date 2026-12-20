@@ -92,7 +92,7 @@ Open your server's address in a browser. Every line of the setup checklist shoul
 
 ### 4. Connect your AI app
 
-Your connector address is your server's address with `/mcp` at the end, like `https://icloud-mcp.<your-subdomain>.workers.dev/mcp`. Any app that supports remote MCP servers (Streamable HTTP with OAuth) can use it. When the app connects, your server's sign-in page opens: type your iCloud Mail address and the app-specific password, then press **Allow**.
+Your connector address is your server's address with `/mcp` at the end, like `https://icloud-mcp.<your-subdomain>.workers.dev/mcp`. Any app that supports remote MCP servers can use it. Apps that still use MCP's older HTTP+SSE transport connect to `/sse` instead. When the app connects, your server's sign-in page opens: type your iCloud Mail address and the app-specific password, then press **Allow**.
 
 Menu names change between versions, so look for "connectors", "MCP servers" or "tools" if a step below doesn't match.
 
@@ -115,6 +115,20 @@ Menu names change between versions, so look for "connectors", "MCP servers" or "
 
 Try asking: *"What unread mail do I have from this week?"* or *"What's on my calendar tomorrow?"*
 
+#### What works where
+
+| Your app supports | Use |
+| --- | --- |
+| Remote MCP over Streamable HTTP with OAuth (most current apps) | `https://YOUR-SERVER/mcp` |
+| Remote MCP over the older HTTP+SSE transport | `https://YOUR-SERVER/sse` |
+| OAuth, but asks you for a client ID instead of registering itself | Type any short name as the client ID (for example `my-laptop`) and leave the client secret empty. Apps that identify themselves with a client ID metadata URL work too. |
+| Only a fixed token in a header (some agent frameworks, automation tools, API playgrounds) | Set the optional `API_TOKEN` secret (32+ random characters) and send `Authorization: Bearer <API_TOKEN>`. Anyone with this token can use your iCloud through the server, so keep it as safe as the app password. |
+| Only local (stdio) MCP servers | Run `npx mcp-remote https://YOUR-SERVER/mcp` as the server command. |
+
+Checked against the official MCP TypeScript SDK client and the MCP Inspector, over both transports, with dynamic registration, a client ID metadata document, a typed-in client ID and token refresh (`npm test` runs the SDK checks).
+
+What can't connect: an app that supports neither OAuth nor a custom `Authorization` header has no way to prove it's yours, so it can't use this server. Neither can an app that requires a client secret it can't leave empty: this server only has public clients, since a secret in an app on your device protects nothing.
+
 ## Settings
 
 | Name | Type | Default | What it does |
@@ -125,16 +139,19 @@ Try asking: *"What unread mail do I have from this week?"* or *"What's on my cal
 | `DEFAULT_TIMEZONE` | variable | `UTC` | Time zone for calendar and reminder times, like `Asia/Taipei` |
 | `READ_ONLY` | variable | `false` | Set to `true` to offer only the tools that read |
 | `ICLOUD_FROM`, `ICLOUD_FROM_NAME` | variable | your address | Send from one of your iCloud aliases, and with a display name |
+| `API_TOKEN` | secret | none | Optional: a fixed token of 32+ characters for apps that can send an `Authorization` header but can't sign in with OAuth. Leave it unset unless you need it |
 | `STRICT_REDIRECTS` | variable | `false` | Set to `true` to send sign-ins back only to well-known apps, your own device and `ALLOWED_REDIRECT_URIS` |
 | `ALLOWED_REDIRECT_URIS` | variable | none | Extra sign-in return addresses to allow, separated by commas |
 | `ALLOW_LOCALHOST` | variable | `true` | Set to `false` to stop `localhost` apps from connecting |
 | `IMAP_HOST`, `IMAP_PORT`, `SMTP_HOST`, `SMTP_PORT`, `CALDAV_URL`, `CARDDAV_URL` | variable | iCloud's | Point it at another provider's servers (most standard ones work) |
+| `SSE` | Durable Object binding | created on deploy | Holds the live event streams of apps that use the older `/sse` transport; nothing is written to disk |
 | `STATE` | KV binding | created on deploy | The random signing secret, wrong-try counters, used sign-in codes, and where iCloud keeps your calendars and contacts |
 
 ## How it works
 
-- `src/oauth.js`: OAuth 2.1 with PKCE, dynamic client registration and protected-resource metadata, the sign-in flow that MCP clients expect. Public clients only (no client secrets); the client id may come in the form or by HTTP Basic auth. Tokens are signed with a key made from a random secret (created on first use and kept in KV, or `TOKEN_SECRET`) plus your app password, so they need no database and all stop working when either changes. Access tokens last 1 hour, refresh tokens 30 days.
-- `src/mcp.js`: the MCP endpoint (Streamable HTTP, JSON responses, no sessions; protocol versions 2024-11-05 to 2025-11-25). There is no older SSE endpoint; apps that need one can use `mcp-remote`.
+- `src/oauth.js`: OAuth 2.1 as the MCP authorization spec describes it: PKCE (S256), protected-resource metadata (RFC 9728), authorization server metadata (RFC 8414), dynamic client registration (RFC 7591), client ID metadata documents, resource indicators (RFC 8707), the `iss` response parameter (RFC 9207) and rotating refresh tokens. Public clients only; the client id may come in the form or by HTTP Basic auth. Tokens are signed with a key made from a random secret (created on first use and kept in KV, or `TOKEN_SECRET`) plus your app password, so they need no database and all stop working when either changes. Access tokens last 1 hour, refresh tokens 30 days.
+- `src/mcp.js`: the MCP endpoint (Streamable HTTP, JSON responses, no sessions; protocol versions 2024-11-05 to 2025-11-25).
+- `src/sse.js`: the older HTTP+SSE transport at `/sse` and `/messages`. Each open stream lives in a small Durable Object while the app is connected.
 - `src/imap.js`, `src/smtp.js`: small IMAP and SMTP clients over Cloudflare's TCP sockets (`cloudflare:sockets`). Reading uses `EXAMINE` and `BODY.PEEK`, so it never marks mail as read. Sent mail is kept in Sent Messages.
 - `src/dav.js`, `src/calendar.js`, `src/contacts.js`: CalDAV and CardDAV over `fetch`, with iCalendar and vCard reading and writing (`src/ical.js`), time zones through `Intl`, and repeating events expanded.
 - `src/mime.js`: reads message text, HTML and attachments, including Chinese and other non-English mail (UTF-8, Big5 and other character sets).
@@ -177,6 +194,6 @@ MIT
 1. 到 [account.apple.com](https://account.apple.com) › 登入與安全性 › App 專用密碼，建立一組（例如命名為 `Cloudflare MCP`）並複製下來。
 2. 按上方的 **Deploy to Cloudflare**，或用指令 `npx wrangler deploy` 部署。
 3. 設定兩個密鑰：`ICLOUD_USERNAME`（你的 iCloud 郵件地址）、`ICLOUD_APP_PASSWORD`（第 1 步的 App 專用密碼）。類型一定要選 Secret，不要用一般文字變數（Plaintext），一般變數的值會直接顯示在後台。可以用 `npx wrangler secret put 名稱`，或在 Cloudflare 後台 Workers & Pages › 你的 Worker › Settings › Variables and Secrets 新增。另外可以加一個一般變數 `DEFAULT_TIMEZONE`，填 `Asia/Taipei`，行事曆時間就會用台灣時間。
-4. 在你的 AI App 加入遠端 MCP 伺服器，網址是 `https://你的網址/mcp`（例如 ChatGPT 的開發者模式連接器、Claude 的自訂連接器、VS Code 或 Cursor 的 `mcp.json`，各 App 的設定方式見上方英文說明）。連接時會打開登入頁，輸入同一組 iCloud 郵件地址和 App 專用密碼，再按 Allow。登入頁會寫出登入後會回到哪個網站或 App，只在你自己發起連接時才按 Allow。
+4. 在你的 AI App 加入遠端 MCP 伺服器，網址是 `https://你的網址/mcp`（例如 ChatGPT 的開發者模式連接器、Claude 的自訂連接器、VS Code 或 Cursor 的 `mcp.json`，各 App 的設定方式見上方英文說明）。還在用舊版 SSE 傳輸的 App 改用 `https://你的網址/sse`。連接時會打開登入頁，輸入同一組 iCloud 郵件地址和 App 專用密碼，再按 Allow。登入頁會寫出登入後會回到哪個網站或 App，只在你自己發起連接時才按 Allow。要你自己填用戶端 ID 的 App，隨便填一個短名稱、密鑰留空即可；只能在標頭送固定權杖的工具，可以另外設定 `API_TOKEN` 密鑰（32 個字元以上，和 App 專用密碼一樣要保密）。
 
 **想中斷存取：** 到 Apple 帳號撤銷那組 App 專用密碼，所有已連接的 App 都會失去存取。

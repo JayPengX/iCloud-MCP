@@ -82,14 +82,14 @@ export function messagePage(title, text, status = 200) {
   return page(title, `${MARK}<h1>${e(title)}</h1><p class="lead">${e(text)}</p>`, status);
 }
 
-export function approvePage({ req, clientName, returnTo, host, error, status = 200 }) {
+export function approvePage({ req, clientName, clientSource, returnTo, host, error, status = 200 }) {
   const hidden = Object.entries(req)
     .map(([k, v]) => `<input type="hidden" name="${e(k)}" value="${e(v)}">`)
     .join('');
   return page(
     'Sign in to connect iCloud',
     `${MARK}<h1>Connect your iCloud</h1>
-<p class="lead"><b>${e(clientName)}</b> is asking to use your Mail, Calendars, Reminders and Contacts through <b>${e(host)}</b>.</p>
+<p class="lead"><b>${e(clientName)}</b>${clientSource ? ` (described by ${e(clientSource)})` : ''} is asking to use your Mail, Calendars, Reminders and Contacts through <b>${e(host)}</b>.</p>
 <div class="dest">${INFO}<span>After you allow it, you go back to <b>${e(returnTo.label)}</b>.</span></div>
 ${error ? `<div class="err" role="alert">${ALERT}<span>${e(error)}</span></div>` : ''}
 <form method="post" action="/authorize">${hidden}
@@ -106,7 +106,7 @@ ${error ? `<div class="err" role="alert">${ALERT}<span>${e(error)}</span></div>`
   );
 }
 
-export function homePage({ origin, checks, version }) {
+export function homePage({ origin, checks }) {
   const items = checks
     .map(([label, ok]) => `<li><span class="dot ${ok ? 'ok' : 'miss'}" aria-label="${ok ? 'done' : 'missing'}">${ok ? '✓' : '!'}</span>${e(label)}</li>`)
     .join('');
@@ -119,6 +119,6 @@ export function homePage({ origin, checks, version }) {
 <code class="url">${e(origin)}/mcp</code>
 <p class="label">${ready ? 'Ready' : 'Setup'}</p>
 <ul class="checks">${items}</ul>
-<p class="help">Version ${e(version)}. Setup steps are in the <a href="${PROJECT}#readme" rel="noopener noreferrer">README</a>.</p>`,
+<p class="help">Works with any app that supports remote MCP servers. Setup steps are in the <a href="${PROJECT}#readme" rel="noopener noreferrer">README</a>.</p>`,
   );
 }

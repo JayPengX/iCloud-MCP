@@ -10,6 +10,16 @@ workers_dev = true
 [[kv_namespaces]]
 binding = "STATE"
 
+# Holds the event streams of apps that use MCP's older HTTP+SSE transport (/sse).
+# Nothing is stored; each stream lives only while the app is connected. Free plan is enough.
+[[durable_objects.bindings]]
+name = "SSE"
+class_name = "SseSession"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SseSession"]
+
 # Runs before every `wrangler deploy` and `wrangler dev`: stops if a secret was put in [vars].
 [build]
 command = "node scripts/check-config.mjs"

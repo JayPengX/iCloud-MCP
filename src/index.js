@@ -1,5 +1,6 @@
 import { connect } from 'cloudflare:sockets';
 import { handle } from './app.js';
+export { SseSession } from './sse.js';
 
 export default {
   async fetch(request, env) {

@@ -61,7 +61,7 @@ test('discovery documents', async () => {
   assert.equal(pr.resource, ORIGIN + '/mcp');
   const r = await call(env, '/mcp', { method: 'POST', body: '{}' });
   assert.equal(r.status, 401);
-  assert.match(r.headers.get('www-authenticate'), /resource_metadata="https:\/\/icloud\.example\.com\/\.well-known\/oauth-protected-resource"/);
+  assert.match(r.headers.get('www-authenticate'), /resource_metadata="https:\/\/icloud\.example\.com\/\.well-known\/oauth-protected-resource\/mcp"/);
 });
 
 test('full sign-in, MCP calls, refresh', async () => {
@@ -305,4 +305,32 @@ test('discovery works the ways different MCP clients look for it, with CORS for 
   assert.equal(unauth.status, 401);
   assert.match(unauth.headers.get('www-authenticate'), /resource_metadata=/);
   assert.match(unauth.headers.get('access-control-expose-headers'), /www-authenticate/);
+});
+
+test('an optional fixed API_TOKEN works for tools that cannot do OAuth, and only when long enough', async () => {
+  const token = 'x'.repeat(40);
+  const env = { ...base(), API_TOKEN: token };
+  const ok = await (await rpc(env, token, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).json();
+  assert.ok(ok.result.tools.length > 20);
+  assert.equal((await rpc(env, 'y'.repeat(40), { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status, 401);
+  assert.equal((await rpc({ ...base(), API_TOKEN: 'short' }, 'short', { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status, 401);
+});
+
+test('resource indicators: tokens only for this server', async () => {
+  const env = base();
+  const reg = await (await call(env, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [CB] }) })).json();
+  const q = { response_type: 'code', client_id: reg.client_id, redirect_uri: CB, code_challenge: b64url(await sha256('v'.repeat(50))), code_challenge_method: 'S256', resource: 'https://other.example/mcp' };
+  const res = await call(env, `/authorize?${new URLSearchParams(q)}`);
+  assert.equal(new URL(res.headers.get('location')).searchParams.get('error'), 'invalid_target');
+});
+
+test('a refresh token works once (with a short grace for retries)', async () => {
+  const env = base();
+  const t = await tokens(env);
+  const refresh = () => call(env, '/token', form({ grant_type: 'refresh_token', refresh_token: t.refresh_token, client_id: t.client_id }));
+  assert.equal((await refresh()).status, 200);
+  assert.equal((await refresh()).status, 200, 'a retry within the grace period still works');
+  const key = [...env.STATE.m.keys()].find((k) => k.startsWith('rt-used:'));
+  env.STATE.m.set(key, String(Math.floor(Date.now() / 1000) - 600));
+  assert.equal((await refresh()).status, 400);
 });

@@ -13,6 +13,7 @@ export const SCOPE = 'icloud';
 const ACCESS_TTL = 60 * 60;
 const REFRESH_TTL = 30 * 24 * 60 * 60;
 const CODE_TTL = 5 * 60;
+const REFRESH_GRACE = 120;
 export const MIN_PASSWORD = 12;
 const FAILS_PER_NETWORK_HOUR = 10;
 
@@ -154,12 +155,14 @@ export function metadata(origin) {
     code_challenge_methods_supported: ['S256'],
     token_endpoint_auth_methods_supported: ['none'],
     scopes_supported: [SCOPE],
+    client_id_metadata_document_supported: true,
+    authorization_response_iss_parameter_supported: true,
   };
 }
 
-export function resourceMetadata(origin) {
+export function resourceMetadata(origin, endpoint = '/mcp') {
   return {
-    resource: `${origin}/mcp`,
+    resource: `${origin}${endpoint}`,
     authorization_servers: [origin],
     scopes_supported: [SCOPE],
     bearer_methods_supported: ['header'],
@@ -181,6 +184,65 @@ function oauthError(error, description, status = 400) {
 }
 
 // ---------- dynamic client registration ----------
+
+// ---------- clients ----------
+// An app can identify itself three ways, and all are public clients (no secret):
+//  1. dynamic registration: /register hands back a signed client id that carries its return addresses;
+//  2. a client ID metadata document: the client id is an https URL serving JSON that lists them;
+//  3. a client id typed in by hand: any short plain string, with the return address checked
+//     against the same rules as everywhere else.
+const MANUAL_ID = /^[A-Za-z0-9._:~-]{1,200}$/;
+
+function cimdUrlOk(id) {
+  let u;
+  try {
+    u = new URL(id);
+  } catch {
+    return false;
+  }
+  return u.protocol === 'https:' && u.hostname.includes('.') && u.pathname.length > 1 && !u.hash && !u.username && !u.password;
+}
+
+async function fetchClientMetadata(id, env, deps) {
+  const key = `cimd:${b64url(await sha256(id))}`;
+  const cached = env.STATE && (await env.STATE.get(key));
+  if (cached) return JSON.parse(cached);
+  const get = deps?.metadataFetch || fetch;
+  let doc;
+  try {
+    const r = await get(id, { headers: { accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(5000) });
+    if (!r.ok) return null;
+    const text = await r.text();
+    if (text.length > 10000) return null;
+    doc = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!doc || doc.client_id !== id || !Array.isArray(doc.redirect_uris) || !doc.redirect_uris.length || doc.redirect_uris.length > 10) return null;
+  if (doc.client_secret || ['client_secret_post', 'client_secret_basic', 'client_secret_jwt'].includes(doc.token_endpoint_auth_method)) return null;
+  const client = { r: doc.redirect_uris.map(String), n: String(doc.client_name || new URL(id).host).slice(0, 80), meta: new URL(id).host };
+  if (env.STATE) await env.STATE.put(key, JSON.stringify(client), { expirationTtl: 3600 });
+  return client;
+}
+
+export async function resolveClient(env, clientId, deps) {
+  const id = String(clientId || '');
+  if (!id || id.length > 2000) return null;
+  if (cimdUrlOk(id)) return fetchClientMetadata(id, env, deps);
+  const sealed = await unseal(env, id, 'client');
+  if (sealed) return sealed;
+  // A signed id that no longer opens (the app password changed) must not fall through to "typed in".
+  if (id.includes('.') && id.length > 60) return null;
+  if (MANUAL_ID.test(id)) return { r: null, n: id, manual: true };
+  return null;
+}
+
+// Tokens are for this server only (RFC 8707); a request naming another resource is refused.
+export function resourceOk(resource, origin) {
+  if (!resource) return true;
+  const want = [origin, `${origin}/`, `${origin}/mcp`, `${origin}/sse`];
+  return want.includes(String(resource));
+}
 
 export async function register(request, env) {
   if (!ownerReady(env)) return oauthError('temporarily_unavailable', 'The owner has not set ICLOUD_USERNAME and ICLOUD_APP_PASSWORD yet', 503);
@@ -242,7 +304,7 @@ async function noteFailure(env, net, count) {
   await env.STATE.put(`fail:${net}:${hourBucket()}`, String(count + 1), { expirationTtl: 7200 });
 }
 
-async function readAuthParams(env, params) {
+async function readAuthParams(env, params, origin, deps) {
   const p = (k) => (params.get(k) || '').toString();
   const req = {
     response_type: p('response_type'),
@@ -254,49 +316,53 @@ async function readAuthParams(env, params) {
     scope: p('scope'),
     resource: p('resource'),
   };
-  const client = await unseal(env, req.client_id, 'client');
-  if (!client) return { fatal: 'This app is not registered with this server, or it was registered before the owner changed the app password. Remove the connector and add it again.' };
-  if (!req.redirect_uri && client.r.length === 1) req.redirect_uri = client.r[0];
-  if (!client.r.includes(req.redirect_uri) || !redirectAllowed(req.redirect_uri, env)) return { fatal: 'The return address does not match the one this app registered.' };
+  const client = await resolveClient(env, req.client_id, deps);
+  if (!client) return { fatal: 'This app is not registered with this server, or it was registered before the owner changed the app password. Remove the connection in the app and add it again.' };
+  if (!req.redirect_uri && client.r?.length === 1) req.redirect_uri = client.r[0];
+  if (!req.redirect_uri) return { fatal: 'The app did not say where to send you back to.' };
+  if ((client.r && !client.r.includes(req.redirect_uri)) || !redirectAllowed(req.redirect_uri, env)) return { fatal: 'The return address does not match the one this app registered, or this server does not send sign-ins there.' };
   // From here on errors go back to the app.
   if (req.response_type !== 'code') return { req, client, error: 'unsupported_response_type' };
   if (req.code_challenge_method !== 'S256' || !/^[A-Za-z0-9_-]{43,128}$/.test(req.code_challenge)) return { req, client, error: 'invalid_request', desc: 'PKCE with S256 is required' };
+  if (!resourceOk(req.resource, origin)) return { req, client, error: 'invalid_target', desc: 'Tokens from this server are only for this server' };
   return { req, client };
 }
 
-function backToApp(req, params) {
+function backToApp(req, params, issuer) {
   const u = new URL(req.redirect_uri);
   for (const [k, v] of Object.entries(params)) if (v) u.searchParams.set(k, v);
   if (req.state) u.searchParams.set('state', req.state);
+  if (issuer) u.searchParams.set('iss', issuer); // RFC 9207
   return new Response(null, { status: 302, headers: { location: u.toString(), 'cache-control': 'no-store' } });
 }
 
-export async function authorize(request, env) {
+export async function authorize(request, env, deps) {
   const url = new URL(request.url);
+  const origin = env.PUBLIC_ORIGIN || url.origin;
   if (!ownerReady(env)) {
     return messagePage('Not set up yet', 'This server needs its ICLOUD_USERNAME and ICLOUD_APP_PASSWORD secrets and its STATE KV namespace before anyone can connect. See the README.', 503);
   }
   const params = request.method === 'POST' ? await request.formData() : url.searchParams;
-  const check = await readAuthParams(env, params);
+  const check = await readAuthParams(env, params, origin, deps);
   if (check.fatal) return messagePage('Cannot connect', check.fatal, 400);
-  if (check.error) return backToApp(check.req, { error: check.error, error_description: check.desc });
+  if (check.error) return backToApp(check.req, { error: check.error, error_description: check.desc }, origin);
   const { req, client } = check;
   const returnTo = describeReturn(req.redirect_uri);
 
-  if (request.method !== 'POST') return approvePage({ req, clientName: client.n, returnTo, host: url.host });
+  if (request.method !== 'POST') return approvePage({ req, clientName: client.n, clientSource: client.meta, returnTo, host: url.host });
 
-  if (params.get('decision') === 'deny') return backToApp(req, { error: 'access_denied' });
+  if (params.get('decision') === 'deny') return backToApp(req, { error: 'access_denied' }, origin);
 
   const net = networkOf(request.headers.get('cf-connecting-ip'));
   const count = await failCount(env, net);
   if (count >= FAILS_PER_NETWORK_HOUR) {
-    return approvePage({ req, clientName: client.n, returnTo, host: url.host, error: 'Too many wrong tries from this network. Try again in an hour.', status: 429 });
+    return approvePage({ req, clientName: client.n, clientSource: client.meta, returnTo, host: url.host, error: 'Too many wrong tries from this network. Try again in an hour.', status: 429 });
   }
   const passOk = sameBytes(await sha256(normPassword(params.get('password'))), await sha256(ownerPassword(env)));
   const ok = sameUser(params.get('username'), env) && passOk;
   if (!ok) {
     await noteFailure(env, net, count);
-    return approvePage({ req, clientName: client.n, returnTo, host: url.host, error: 'That address or app-specific password is not right.', status: 401 });
+    return approvePage({ req, clientName: client.n, clientSource: client.meta, returnTo, host: url.host, error: 'That address or app-specific password is not right.', status: 401 });
   }
   const code = await seal(env, {
     typ: 'code',
@@ -307,7 +373,7 @@ export async function authorize(request, env) {
     j: b64url(crypto.getRandomValues(new Uint8Array(12))),
     exp: now() + CODE_TTL,
   });
-  return backToApp(req, { code });
+  return backToApp(req, { code }, origin);
 }
 
 // ---------- token ----------
@@ -319,7 +385,7 @@ async function issue(env, clientId) {
   return json({ access_token: access, token_type: 'Bearer', expires_in: ACCESS_TTL, refresh_token: refresh, scope: SCOPE }, 200, CORS);
 }
 
-export async function token(request, env) {
+export async function token(request, env, deps) {
   if (!ownerReady(env)) return oauthError('temporarily_unavailable', 'The owner has not set ICLOUD_USERNAME and ICLOUD_APP_PASSWORD yet', 503);
   let form;
   try {
@@ -337,8 +403,10 @@ export async function token(request, env) {
       clientId = decodeURIComponent(atob(basic[1]).split(':')[0]);
     } catch {}
   }
-  const client = await unseal(env, clientId, 'client');
+  const client = await resolveClient(env, clientId, deps);
   if (!client) return oauthError('invalid_client', 'Unknown client; register again', 401);
+  const origin = env.PUBLIC_ORIGIN || new URL(request.url).origin;
+  if (!resourceOk(form.get('resource'), origin)) return oauthError('invalid_target', 'Tokens from this server are only for this server');
   const cid = b64url(await sha256(clientId));
 
   if (grant === 'authorization_code') {
@@ -361,6 +429,14 @@ export async function token(request, env) {
   if (grant === 'refresh_token') {
     const rt = await unseal(env, String(form.get('refresh_token') || ''), 'rt');
     if (!rt || rt.c !== cid) return oauthError('invalid_grant', 'The refresh token is wrong or has expired');
+    // Refresh tokens rotate: each one works once. A short grace period lets an app that
+    // retried a request (or lost the answer) still get through.
+    if (env.STATE && rt.j) {
+      const key = `rt-used:${rt.j}`;
+      const usedAt = Number((await env.STATE.get(key)) || 0);
+      if (usedAt && now() - usedAt > REFRESH_GRACE) return oauthError('invalid_grant', 'This refresh token was already used; sign in again');
+      if (!usedAt) await env.STATE.put(key, String(now()), { expirationTtl: Math.max(60, rt.exp - now() + 60) });
+    }
     return issue(env, clientId);
   }
 
@@ -371,5 +447,8 @@ export async function checkBearer(request, env) {
   const h = request.headers.get('authorization') || '';
   const m = /^Bearer\s+(\S+)$/i.exec(h);
   if (!m) return null;
+  // Optional fixed token for tools that can send a header but can't sign in with OAuth.
+  const fixed = String(env.API_TOKEN || '');
+  if (fixed.length >= 32 && sameBytes(await sha256(m[1]), await sha256(fixed))) return { typ: 'at', c: 'api-token' };
   return unseal(env, m[1], 'at');
 }

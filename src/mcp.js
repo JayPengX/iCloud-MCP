@@ -65,16 +65,9 @@ async function handleOne(msg, ctx) {
   }
 }
 
-export async function handleMcp(request, env, deps) {
-  if (request.method !== 'POST') {
-    return new Response('This MCP server answers POST requests only.', { status: 405, headers: { allow: 'POST', ...CORS } });
-  }
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return json(rpcError(null, -32700, 'Parse error'), 400, CORS);
-  }
+// Runs one JSON-RPC message or batch; returns the reply (an object, an array, or null for
+// notifications only). Shared by the Streamable HTTP endpoint and the older SSE transport.
+export async function runMessages(body, env, deps) {
   let session = null;
   const readOnly = String(env.READ_ONLY || '').toLowerCase() === 'true';
   const ctx = {
@@ -96,9 +89,30 @@ export async function handleMcp(request, env, deps) {
       const r = await handleOne(m, ctx);
       if (r) out.push(r);
     }
-    if (!out.length) return new Response(null, { status: 202, headers: CORS });
-    return json(batch ? out : out[0], 200, CORS);
+    if (!out.length) return null;
+    return batch ? out : out[0];
   } finally {
     if (session) await session.close();
   }
+}
+
+export async function handleMcp(request, env, deps) {
+  if (request.method !== 'POST') {
+    // This server never starts messages on its own, so there is no stream to open (allowed by the spec).
+    return new Response('This MCP endpoint answers POST requests. For the older SSE transport, use /sse.', { status: 405, headers: { allow: 'POST', ...CORS } });
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json(rpcError(null, -32700, 'Parse error'), 400, CORS);
+  }
+  const reply = await runMessages(body, env, deps);
+  if (!reply) return new Response(null, { status: 202, headers: CORS });
+  const accept = request.headers.get('accept') || '';
+  if (/text\/event-stream/i.test(accept) && !/application\/json|\*\/\*/i.test(accept)) {
+    // A client that takes only event streams gets the same reply as one event.
+    return new Response(`event: message\ndata: ${JSON.stringify(reply)}\n\n`, { headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-store', ...CORS } });
+  }
+  return json(reply, 200, CORS);
 }
