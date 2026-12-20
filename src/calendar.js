@@ -3,10 +3,24 @@ import { Dav } from './dav.js';
 import { textOf, findAll } from './xml.js';
 import {
   durationMs, escapeText, exdatesOf, formatInZone, icsDate, icsUtc, occurrences, param, parseIcs, prop, props, stampLike,
-  randomUid, readInput, readTime, serialize, setProp, unescapeText, validZone,
+  randomUid, readInput, readTime, serialize, setProp, unescapeText, validZone, zonedToUtc, zoneOffset,
 } from './ical.js';
 
 const ACTS = 'This changes the real iCloud account: it shows up on every device signed in to it.';
+
+const repeatSchema = {
+  type: 'object',
+  description: 'Make it repeat.',
+  properties: {
+    frequency: { type: 'string', enum: ['daily', 'weekly', 'monthly', 'yearly'] },
+    interval: { type: 'integer', minimum: 1, maximum: 365, description: 'Every this many days, weeks, months or years. Default 1.' },
+    days: { type: 'array', items: { type: 'string', enum: ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'] }, description: 'For weekly: which weekdays. Default the start day.' },
+    count: { type: 'integer', minimum: 1, maximum: 1000, description: 'Stop after this many times.' },
+    until: { type: 'string', description: 'Stop after this date, YYYY-MM-DD.' },
+  },
+  required: ['frequency'],
+  additionalProperties: false,
+};
 
 export const CALENDAR_TOOLS = [
   {
@@ -38,7 +52,7 @@ export const CALENDAR_TOOLS = [
   {
     name: 'create_event',
     title: 'Create an event',
-    description: `Add an event to an iCloud calendar. ${ACTS}`,
+    description: `Add an event to an iCloud calendar, once or repeating. ${ACTS}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -50,6 +64,7 @@ export const CALENDAR_TOOLS = [
         notes: { type: 'string' },
         url: { type: 'string' },
         alert_minutes_before: { type: 'integer', minimum: 0, maximum: 40320, description: 'Add an alert this many minutes before.' },
+        repeat: repeatSchema,
         time_zone: { type: 'string', description: 'IANA time zone the times are in. Default: the server\'s.' },
       },
       required: ['title', 'start'],
@@ -72,6 +87,8 @@ export const CALENDAR_TOOLS = [
         notes: { type: 'string', description: 'Empty string removes them.' },
         url: { type: 'string', description: 'Empty string removes it.' },
         occurrence: { type: 'string', description: 'For a repeating event: the occurrence value from list_events, to change only that one.' },
+        repeat: { ...repeatSchema, description: 'Change how the whole series repeats, or make a single event repeat.' },
+        stop_repeating: { type: 'boolean', description: 'Turn a repeating event into a single event at its first date.' },
         time_zone: { type: 'string' },
       },
       required: ['id'],
@@ -166,6 +183,41 @@ const priorityName = (v) => {
   if (!n) return undefined;
   return n <= 4 ? 'high' : n === 5 ? 'medium' : 'low';
 };
+
+// {frequency, interval, days, count, until} -> an RRULE value.
+export function buildRrule(rep, tz, allDay) {
+  const freq = String(rep.frequency || '').toUpperCase();
+  if (!['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'].includes(freq)) throw new Error('repeat.frequency must be daily, weekly, monthly or yearly');
+  const parts = [`FREQ=${freq}`];
+  const interval = Number(rep.interval || 1);
+  if (!Number.isInteger(interval) || interval < 1 || interval > 365) throw new Error('repeat.interval must be a whole number from 1 to 365');
+  if (interval > 1) parts.push(`INTERVAL=${interval}`);
+  if (rep.days?.length) {
+    if (freq !== 'WEEKLY') throw new Error('repeat.days works with weekly repeats only');
+    const days = [...new Set(rep.days.map((d) => String(d).toUpperCase()))];
+    if (days.some((d) => !['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'].includes(d))) throw new Error('repeat.days are MO, TU, WE, TH, FR, SA, SU');
+    parts.push(`BYDAY=${days.join(',')}`);
+  }
+  if (rep.count != null && rep.until) throw new Error('Give repeat.count or repeat.until, not both');
+  if (rep.count != null) {
+    if (!Number.isInteger(rep.count) || rep.count < 1 || rep.count > 1000) throw new Error('repeat.count must be from 1 to 1000');
+    parts.push(`COUNT=${rep.count}`);
+  }
+  if (rep.until) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(rep.until).trim());
+    if (!m) throw new Error('repeat.until must look like 2027-06-30');
+    parts.push(`UNTIL=${allDay ? icsDate(+m[1], +m[2], +m[3]) : icsUtc(zonedToUtc(+m[1], +m[2], +m[3], 23, 59, 59, tz))}`);
+  }
+  return parts.join(';');
+}
+
+// A zone whose clocks never change in the coming year can hold a repeating event in UTC;
+// one with daylight saving needs the zone named, so the time stays put on the wall clock.
+function steadyZone(tz, ms) {
+  const first = zoneOffset(tz, ms);
+  for (let i = 1; i <= 12; i++) if (zoneOffset(tz, ms + i * 30 * 86400000) !== first) return false;
+  return true;
+}
 
 // Who is invited and who organised it, read-only (this server never sends invitations).
 function people(ev) {
@@ -433,6 +485,7 @@ export class Calendars {
     this.setText(ev, 'LOCATION', args.location);
     this.setText(ev, 'DESCRIPTION', args.notes);
     if (args.url) setProp(ev, 'URL', String(args.url));
+    if (args.repeat) this.setRepeat(ev, args.repeat, tz);
     if (Number.isInteger(args.alert_minutes_before)) {
       ev.children.push({
         name: 'VALARM',
@@ -448,6 +501,22 @@ export class Calendars {
     const href = new URL(`${encodeURIComponent(uid)}.ics`, cal.id.endsWith('/') ? cal.id : cal.id + '/').toString();
     await this.put(href, ics, null, true);
     return { created: true, id: href, calendar: cal.name, ...this.summary(ev, tz) };
+  }
+
+  setRepeat(ev, rep, tz) {
+    const start = readTime(prop(ev, 'DTSTART'), tz);
+    setProp(ev, 'RRULE', buildRrule(rep, tz, start.allDay));
+    if (!start.allDay && /Z$/.test(prop(ev, 'DTSTART').value) && tz !== 'UTC' && !steadyZone(tz, start.ms)) {
+      // Write the times in the event's own zone so a weekly 9:00 stays 9:00 across daylight saving.
+      const end = readTime(prop(ev, 'DTEND'), tz);
+      const local = (ms) => stampLike({ value: '20000101T000000', params: `;TZID=${tz}` }, ms, tz);
+      const s = local(start.ms);
+      setProp(ev, 'DTSTART', s.value, s.params);
+      if (end) {
+        const e = local(end.ms);
+        setProp(ev, 'DTEND', e.value, e.params);
+      }
+    }
   }
 
   summary(comp, tz) {
@@ -500,6 +569,14 @@ export class Calendars {
     this.setText(ev, 'LOCATION', args.location);
     this.setText(ev, 'DESCRIPTION', args.notes);
     if (args.url !== undefined) setProp(ev, 'URL', args.url === '' ? null : String(args.url));
+    if ((args.repeat || args.stop_repeating) && single !== undefined) throw new Error('repeat and stop_repeating change the whole series; leave out occurrence');
+    if (args.repeat && args.stop_repeating) throw new Error('Give repeat or stop_repeating, not both');
+    if (args.repeat) this.setRepeat(ev, args.repeat, tz);
+    if (args.stop_repeating) {
+      ev.props = ev.props.filter((p) => !['RRULE', 'RDATE', 'EXDATE', 'EXRULE'].includes(p.name));
+      const vcal = ics.children.find((c) => c.name === 'VCALENDAR') || ics;
+      vcal.children = vcal.children.filter((c) => !(c.name === 'VEVENT' && prop(c, 'RECURRENCE-ID')));
+    }
     this.touch(ev, false);
     await this.put(href, ics, etag, false, text);
     return {

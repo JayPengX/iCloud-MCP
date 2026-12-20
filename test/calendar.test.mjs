@@ -180,3 +180,29 @@ test('one occurrence of a repeating event: change it, delete another, invitees s
   assert.deepEqual(ev.events.map((e) => e.start), ['2026-12-21T08:00:00+08:00', '2027-01-11T08:00:00+08:00']);
   await assert.rejects(cal.updateEvent({ id, occurrence: '2026-12-22T08:00', title: 'x' }), /no occurrence starting/);
 });
+
+test('create a repeating event; daylight-saving zones keep their wall-clock time; stop repeating', async () => {
+  const store = new Map();
+  const cal = new Calendars(env, { fetch: fakeDav({ store }) });
+  const made = await cal.createEvent({ title: '社團', start: '2027-01-04T16:00', end: '2027-01-04T17:30', repeat: { frequency: 'weekly', days: ['MO', 'TH'], count: 6 } });
+  const raw = () => store.get(new URL(made.id).pathname).data;
+  assert.match(raw(), /RRULE:FREQ=WEEKLY;BYDAY=MO,TH;COUNT=6/);
+  assert.match(raw(), /DTSTART:20270104T080000Z/, 'Taipei has no daylight saving, so UTC is fine');
+  const ev = await cal.listEvents({ start: '2027-01-01', end: '2027-02-01' });
+  assert.deepEqual(ev.events.map((e) => e.start.slice(0, 16)), ['2027-01-04T16:00', '2027-01-07T16:00', '2027-01-11T16:00', '2027-01-14T16:00', '2027-01-18T16:00', '2027-01-21T16:00']);
+
+  const ny = await cal.createEvent({ title: 'Standup', start: '2027-03-08T09:00', time_zone: 'America/New_York', repeat: { frequency: 'daily', until: '2027-03-16' } });
+  const nyRaw = store.get(new URL(ny.id).pathname).data;
+  assert.match(nyRaw, /DTSTART;TZID=America\/New_York:20270308T090000/);
+  assert.match(nyRaw, /UNTIL=20270317T035959Z/);
+  const nyEv = await cal.listEvents({ start: '2027-03-12', end: '2027-03-17', time_zone: 'America/New_York', text: 'Standup' });
+  assert.ok(nyEv.events.every((e) => e.start.slice(11, 16) === '09:00'), 'stays at 9:00 across the March clock change');
+  assert.equal(nyEv.events.length, 5);
+
+  await cal.updateEvent({ id: made.id, stop_repeating: true });
+  assert.doesNotMatch(raw(), /RRULE/);
+  await cal.updateEvent({ id: made.id, repeat: { frequency: 'monthly', interval: 2 } });
+  assert.match(raw(), /RRULE:FREQ=MONTHLY;INTERVAL=2/);
+  await assert.rejects(cal.createEvent({ title: 'x', start: '2027-01-04', repeat: { frequency: 'daily', days: ['MO'] } }), /weekly repeats only/);
+  await assert.rejects(cal.updateEvent({ id: made.id, occurrence: '2027-01-04T16:00', repeat: { frequency: 'daily' } }), /whole series/);
+});

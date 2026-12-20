@@ -16,7 +16,59 @@ const CODE_TTL = 5 * 60;
 export const MIN_PASSWORD = 12;
 const FAILS_PER_NETWORK_HOUR = 10;
 
-export const CLAUDE_CALLBACKS = ['https://claude.ai/api/mcp/auth_callback', 'https://claude.com/api/mcp/auth_callback'];
+// Return addresses of well-known web MCP clients. With STRICT_REDIRECTS=true only these,
+// ALLOWED_REDIRECT_URIS, the known app schemes and this computer are accepted.
+export const KNOWN_CALLBACKS = [
+  'https://claude.ai/api/mcp/auth_callback',
+  'https://claude.com/api/mcp/auth_callback',
+  'https://chatgpt.com/connector_platform_oauth_redirect',
+  'https://vscode.dev/redirect',
+  'https://insiders.vscode.dev/redirect',
+];
+
+// Desktop apps that receive sign-ins on their own URL scheme (RFC 8252 section 7.1).
+export const APP_SCHEMES = ['cursor', 'vscode', 'vscode-insiders', 'windsurf', 'kiro', 'zed', 'raycast', 'claude', 'goose'];
+
+// Schemes that are never a sign-in return address: they run code, read files or open other apps' handlers.
+const NEVER_SCHEMES = new Set(['javascript', 'data', 'file', 'vbscript', 'about', 'blob', 'filesystem', 'view-source', 'ftp', 'ws', 'wss', 'mailto', 'tel', 'sms', 'intent', 'chrome', 'chrome-extension', 'moz-extension', 'resource', 'jar']);
+
+const LOOPBACK = ['localhost', '127.0.0.1', '[::1]'];
+
+// What kind of place a return address is, or null if it may never be used.
+export function redirectKind(uri, env = {}) {
+  let u;
+  try {
+    u = new URL(uri);
+  } catch {
+    return null;
+  }
+  if (u.hash || u.username || u.password || /[\s<>"]/.test(uri)) return null;
+  const strict = String(env.STRICT_REDIRECTS || '').toLowerCase() === 'true';
+  const extra = String(env.ALLOWED_REDIRECT_URIS || '')
+    .split(/[\s,]+/)
+    .filter(Boolean);
+  if (KNOWN_CALLBACKS.includes(uri) || extra.includes(uri)) return 'web';
+  const scheme = u.protocol.slice(0, -1).toLowerCase();
+  if (scheme === 'http') return LOOPBACK.includes(u.hostname) && env.ALLOW_LOCALHOST !== 'false' ? 'local' : null;
+  if (scheme === 'https') return strict || !u.hostname.includes('.') ? null : 'web';
+  if (NEVER_SCHEMES.has(scheme)) return null;
+  // Private-use schemes: known apps, or reverse-domain names like com.example.app.
+  if (APP_SCHEMES.includes(scheme)) return 'app';
+  if (!strict && /^[a-z][a-z0-9-]*(\.[a-z0-9-]+)+$/.test(scheme)) return 'app';
+  return null;
+}
+
+export function redirectAllowed(uri, env) {
+  return redirectKind(uri, env) !== null;
+}
+
+// How the sign-in page names where it sends you back to.
+export function describeReturn(uri) {
+  const u = new URL(uri);
+  if (u.protocol === 'https:') return { kind: 'web', label: u.host };
+  if (u.protocol === 'http:') return { kind: 'local', label: `an app on this device (${u.host})` };
+  return { kind: 'app', label: `the app that opens ${u.protocol}//${u.host || u.pathname.split('/')[0]}` };
+}
 
 const now = () => Math.floor(Date.now() / 1000);
 
@@ -91,23 +143,6 @@ export async function unseal(env, token, typ) {
   }
 }
 
-export function redirectAllowed(uri, env) {
-  let u;
-  try {
-    u = new URL(uri);
-  } catch {
-    return false;
-  }
-  if (u.hash || u.username || u.password) return false;
-  if (CLAUDE_CALLBACKS.includes(uri)) return true;
-  const extra = String(env.ALLOWED_REDIRECT_URIS || '')
-    .split(/[\s,]+/)
-    .filter(Boolean);
-  if (extra.includes(uri)) return true;
-  if (u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)) return env.ALLOW_LOCALHOST !== 'false';
-  return false;
-}
-
 export function metadata(origin) {
   return {
     issuer: origin,
@@ -134,8 +169,10 @@ export function resourceMetadata(origin) {
 
 const CORS = {
   'access-control-allow-origin': '*',
-  'access-control-allow-methods': 'GET, POST, OPTIONS',
-  'access-control-allow-headers': 'content-type, authorization, mcp-protocol-version',
+  'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+  'access-control-allow-headers': 'content-type, authorization, accept, mcp-protocol-version, mcp-session-id, last-event-id',
+  'access-control-expose-headers': 'www-authenticate, mcp-session-id',
+  'access-control-max-age': '86400',
 };
 export { CORS };
 
@@ -156,7 +193,7 @@ export async function register(request, env) {
   const uris = Array.isArray(body.redirect_uris) ? body.redirect_uris.map(String) : [];
   if (!uris.length || uris.length > 5) return oauthError('invalid_redirect_uri', 'Give one to five redirect_uris');
   const bad = uris.find((u) => !redirectAllowed(u, env));
-  if (bad) return oauthError('invalid_redirect_uri', `This server does not send sign-ins to ${bad}. Its owner can allow it with ALLOWED_REDIRECT_URIS.`);
+  if (bad) return oauthError('invalid_redirect_uri', `This server does not send sign-ins to ${bad}. Use an https address, a loopback address on this device, or an app URL scheme; the owner can also allow it with ALLOWED_REDIRECT_URIS.`);
   const name = String(body.client_name || 'MCP client').slice(0, 80);
   const issued = now();
   const clientId = await seal(env, { typ: 'client', r: uris, n: name, iat: issued });
@@ -244,22 +281,22 @@ export async function authorize(request, env) {
   if (check.fatal) return messagePage('Cannot connect', check.fatal, 400);
   if (check.error) return backToApp(check.req, { error: check.error, error_description: check.desc });
   const { req, client } = check;
-  const returnHost = new URL(req.redirect_uri).host;
+  const returnTo = describeReturn(req.redirect_uri);
 
-  if (request.method !== 'POST') return approvePage({ req, clientName: client.n, returnHost, host: url.host });
+  if (request.method !== 'POST') return approvePage({ req, clientName: client.n, returnTo, host: url.host });
 
   if (params.get('decision') === 'deny') return backToApp(req, { error: 'access_denied' });
 
   const net = networkOf(request.headers.get('cf-connecting-ip'));
   const count = await failCount(env, net);
   if (count >= FAILS_PER_NETWORK_HOUR) {
-    return approvePage({ req, clientName: client.n, returnHost, host: url.host, error: 'Too many wrong tries from this network. Try again in an hour.', status: 429 });
+    return approvePage({ req, clientName: client.n, returnTo, host: url.host, error: 'Too many wrong tries from this network. Try again in an hour.', status: 429 });
   }
   const passOk = sameBytes(await sha256(normPassword(params.get('password'))), await sha256(ownerPassword(env)));
   const ok = sameUser(params.get('username'), env) && passOk;
   if (!ok) {
     await noteFailure(env, net, count);
-    return approvePage({ req, clientName: client.n, returnHost, host: url.host, error: 'That address or app-specific password is not right.', status: 401 });
+    return approvePage({ req, clientName: client.n, returnTo, host: url.host, error: 'That address or app-specific password is not right.', status: 401 });
   }
   const code = await seal(env, {
     typ: 'code',
@@ -292,7 +329,14 @@ export async function token(request, env) {
     return oauthError('invalid_request', 'Send the token request as a form');
   }
   const grant = String(form.get('grant_type') || '');
-  const clientId = String(form.get('client_id') || '');
+  // Public clients send client_id in the form; some send it with HTTP Basic auth instead.
+  let clientId = String(form.get('client_id') || '');
+  const basic = /^Basic\s+(\S+)$/i.exec(request.headers.get('authorization') || '');
+  if (!clientId && basic) {
+    try {
+      clientId = decodeURIComponent(atob(basic[1]).split(':')[0]);
+    } catch {}
+  }
   const client = await unseal(env, clientId, 'client');
   if (!client) return oauthError('invalid_client', 'Unknown client; register again', 401);
   const cid = b64url(await sha256(clientId));

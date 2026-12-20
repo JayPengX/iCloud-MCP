@@ -35,6 +35,8 @@ button{-webkit-appearance:none;appearance:none;display:block;width:100%;font:inh
 .go{background:var(--accent);color:#fff;margin-top:22px}.go:active{background:var(--accent-press)}
 .no{background:transparent;color:var(--accent);margin-top:6px;font-weight:500}
 .go:focus-visible,.no:focus-visible{outline:3px solid color-mix(in srgb,var(--accent) 45%,transparent);outline-offset:2px}
+.dest{display:flex;gap:10px;align-items:flex-start;background:color-mix(in srgb,var(--accent) 9%,transparent);border-radius:12px;padding:11px 14px;margin:-8px 0 20px;font-size:15px;color:var(--text)}
+.dest svg{flex:none;margin-top:3px;color:var(--accent)}.dest b{font-weight:600;word-break:break-all}
 .note{display:flex;gap:10px;font-size:13px;color:var(--muted);margin:20px 4px 0;line-height:1.45}
 .note svg{flex:none;margin-top:1px;color:var(--faint)}
 code{font:14px ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;word-break:break-all}
@@ -80,7 +82,7 @@ export function messagePage(title, text, status = 200) {
   return page(title, `${MARK}<h1>${e(title)}</h1><p class="lead">${e(text)}</p>`, status);
 }
 
-export function approvePage({ req, clientName, returnHost, host, error, status = 200 }) {
+export function approvePage({ req, clientName, returnTo, host, error, status = 200 }) {
   const hidden = Object.entries(req)
     .map(([k, v]) => `<input type="hidden" name="${e(k)}" value="${e(v)}">`)
     .join('');
@@ -88,6 +90,7 @@ export function approvePage({ req, clientName, returnHost, host, error, status =
     'Sign in to connect iCloud',
     `${MARK}<h1>Connect your iCloud</h1>
 <p class="lead"><b>${e(clientName)}</b> is asking to use your Mail, Calendars, Reminders and Contacts through <b>${e(host)}</b>.</p>
+<div class="dest">${INFO}<span>After you allow it, you go back to <b>${e(returnTo.label)}</b>.</span></div>
 ${error ? `<div class="err" role="alert">${ALERT}<span>${e(error)}</span></div>` : ''}
 <form method="post" action="/authorize">${hidden}
 <div class="group">
@@ -98,7 +101,7 @@ ${error ? `<div class="err" role="alert">${ALERT}<span>${e(error)}</span></div>`
 <button class="go" type="submit" name="decision" value="allow">Allow</button>
 <button class="no" type="submit" name="decision" value="deny" formnovalidate>Don't Allow</button>
 </form>
-<p class="note">${INFO}<span>You'll go back to <code>${e(returnHost)}</code>. The app named itself, so allow it only if you started this and know that address. Only the owner's own iCloud details are accepted here.</span></p>`,
+<p class="note">${INFO}<span>Any MCP app can ask, and it picks its own name. Allow it only if you started this connection yourself and you know ${returnTo.kind === 'web' ? 'that website' : 'that app'}. Only the owner's own iCloud details are accepted here.</span></p>`,
     status,
   );
 }
@@ -111,7 +114,7 @@ export function homePage({ origin, checks, version }) {
   return page(
     'iCloud MCP',
     `${MARK}<h1>iCloud MCP</h1>
-<p class="lead">A private connector that lets its owner's AI assistant use their iCloud Mail, Calendars, Reminders and Contacts.</p>
+<p class="lead">A private MCP server that lets its owner's AI assistant, in any app that supports MCP, use their iCloud Mail, Calendars, Reminders and Contacts.</p>
 <p class="label">Connector URL</p>
 <code class="url">${e(origin)}/mcp</code>
 <p class="label">${ready ? 'Ready' : 'Setup'}</p>

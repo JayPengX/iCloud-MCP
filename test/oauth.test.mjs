@@ -126,14 +126,63 @@ test('wrong PKCE verifier is refused', async () => {
   assert.equal(t.status, 400);
 });
 
-test('unknown return addresses cannot register', async () => {
+test('return addresses: any MCP client, never dangerous ones', async () => {
   const env = base();
-  const reg = await call(env, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://evil.example/cb'] }) });
-  assert.equal(reg.status, 400);
-  const ok = await call(env, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['http://localhost:33418/callback'] }) });
-  assert.equal(ok.status, 201);
-  const env2 = { ...base(), ALLOWED_REDIRECT_URIS: 'https://evil.example/cb' };
-  assert.equal((await call(env2, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://evil.example/cb'] }) })).status, 201);
+  const reg = (uris, e = env) => call(e, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: uris, client_name: 'Test' }) });
+  for (const uri of [
+    'https://chatgpt.com/connector_platform_oauth_redirect',
+    'https://vscode.dev/redirect',
+    'https://app.example.com/oauth/callback',
+    'http://localhost:33418/callback',
+    'http://127.0.0.1:6274/oauth/callback',
+    'http://[::1]:8080/cb',
+    'cursor://anysphere.cursor-mcp/oauth/callback',
+    'vscode://vscode.github-authentication/did-authenticate',
+    'com.example.mcpapp:/oauth2redirect',
+  ]) assert.equal((await reg([uri])).status, 201, uri);
+  for (const uri of [
+    'javascript:alert(1)//',
+    'data:text/html,hi',
+    'file:///etc/passwd',
+    'http://evil.example/cb',
+    'http://192.168.1.5/cb',
+    'https://user:pw@evil.example/cb',
+    'https://ok.example/cb#frag',
+    'https://intranet/cb',
+    'myapp://cb',
+    'chrome-extension://abc/cb',
+    'not a url',
+  ]) assert.equal((await reg([uri])).status, 400, uri);
+  // STRICT_REDIRECTS keeps only known clients, this device, known app schemes and the owner's own list.
+  const strict = { ...base(), STRICT_REDIRECTS: 'true', ALLOWED_REDIRECT_URIS: 'https://mine.example/cb' };
+  assert.equal((await reg(['https://app.example.com/oauth/callback'], strict)).status, 400);
+  assert.equal((await reg(['com.example.mcpapp:/oauth2redirect'], strict)).status, 400);
+  for (const uri of ['https://mine.example/cb', 'https://claude.ai/api/mcp/auth_callback', 'cursor://anysphere.cursor-mcp/oauth/callback', 'http://localhost:1/cb']) {
+    assert.equal((await reg([uri], strict)).status, 201, uri);
+  }
+  assert.equal((await reg(['http://localhost:1/cb'], { ...base(), ALLOW_LOCALHOST: 'false' })).status, 400);
+});
+
+test('a desktop app gets its code on its own URL scheme, and the page says where it goes', async () => {
+  const env = base();
+  const cb = 'cursor://anysphere.cursor-mcp/oauth/callback';
+  const reg = await (await call(env, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [cb], client_name: 'Cursor' }) })).json();
+  const verifier = 'w'.repeat(60);
+  const q = { response_type: 'code', client_id: reg.client_id, redirect_uri: cb, code_challenge: b64url(await sha256(verifier)), code_challenge_method: 'S256', state: 'st', resource: `${ORIGIN}/mcp` };
+  const page = await (await call(env, `/authorize?${new URLSearchParams(q)}`)).text();
+  assert.match(page, /the app that opens cursor:\/\/anysphere\.cursor-mcp/);
+  const res = await call(env, '/authorize', form({ ...q, decision: 'allow', username: env.ICLOUD_USERNAME, password: env.ICLOUD_APP_PASSWORD }));
+  const loc = new URL(res.headers.get('location'));
+  assert.equal(loc.protocol, 'cursor:');
+  assert.equal(loc.searchParams.get('state'), 'st');
+  // This client sends its id with HTTP Basic auth instead of in the form.
+  const tok = await call(env, '/token', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: `Basic ${btoa(`${encodeURIComponent(reg.client_id)}:`)}` },
+    body: new URLSearchParams({ grant_type: 'authorization_code', code: loc.searchParams.get('code'), redirect_uri: cb, code_verifier: verifier }).toString(),
+  });
+  assert.equal(tok.status, 200);
+  assert.ok((await tok.json()).access_token);
 });
 
 test('not set up: short or missing app password', async () => {
@@ -239,4 +288,21 @@ test('the sign-in page loads nothing from elsewhere and labels its fields', asyn
   assert.match(html, /account\.apple\.com/);
   assert.match(html, /github\.com\/JayPengX\/iCloud-MCP/);
   assert.ok(html.indexOf('value="allow"') < html.indexOf('value="deny"'), 'Enter means Allow');
+});
+
+test('discovery works the ways different MCP clients look for it, with CORS for browser clients', async () => {
+  const env = base();
+  for (const path of ['/.well-known/oauth-authorization-server', '/.well-known/oauth-authorization-server/mcp', '/.well-known/openid-configuration']) {
+    const r = await call(env, path);
+    assert.equal(r.status, 200, path);
+    assert.equal((await r.json()).registration_endpoint, `${ORIGIN}/register`);
+  }
+  const pr = await call(env, '/.well-known/oauth-protected-resource/mcp');
+  assert.equal((await pr.json()).resource, `${ORIGIN}/mcp`);
+  const pre = await call(env, '/mcp', { method: 'OPTIONS' });
+  assert.match(pre.headers.get('access-control-allow-headers'), /mcp-session-id/);
+  const unauth = await call(env, '/mcp', { method: 'POST', body: '{}' });
+  assert.equal(unauth.status, 401);
+  assert.match(unauth.headers.get('www-authenticate'), /resource_metadata=/);
+  assert.match(unauth.headers.get('access-control-expose-headers'), /www-authenticate/);
 });

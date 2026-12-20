@@ -10,7 +10,8 @@ export async function handle(request, env, deps) {
 
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
 
-  if (path === '/.well-known/oauth-authorization-server' || path === '/.well-known/openid-configuration') {
+  // Some clients add the resource path after the well-known name (RFC 8414 section 3.1).
+  if (/^\/\.well-known\/(oauth-authorization-server|openid-configuration)(\/mcp)?$/.test(path)) {
     return json(metadata(origin), 200, CORS);
   }
   if (path.startsWith('/.well-known/oauth-protected-resource')) return json(resourceMetadata(origin), 200, CORS);
