@@ -334,3 +334,24 @@ test('a refresh token works once (with a short grace for retries)', async () => 
   env.STATE.m.set(key, String(Math.floor(Date.now() / 1000) - 600));
   assert.equal((await refresh()).status, 400);
 });
+
+test('Claude-style client metadata URL signs in even when the document cannot be fetched', async () => {
+  const env = base();
+  const id = 'https://claude.ai/oauth/mcp-oauth-client-metadata';
+  const failing = { connect: fakeConnect(), metadataFetch: async () => new Response('blocked', { status: 403 }) };
+  const q = { response_type: 'code', client_id: id, redirect_uri: CB, code_challenge: b64url(await sha256('v'.repeat(50))), code_challenge_method: 'S256', state: 's', resource: `${ORIGIN}/mcp` };
+  const page = await handle(new Request(`${ORIGIN}/authorize?${new URLSearchParams(q)}`), env, failing);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /App-specific password/);
+  const res = await handle(new Request(`${ORIGIN}/authorize`, form({ ...q, decision: 'allow', username: env.ICLOUD_USERNAME, password: env.ICLOUD_APP_PASSWORD })), env, failing);
+  const code = new URL(res.headers.get('location')).searchParams.get('code');
+  const tok = await handle(new Request(`${ORIGIN}/token`, form({ grant_type: 'authorization_code', code, client_id: id, redirect_uri: CB, code_verifier: 'v'.repeat(50) })), env, failing);
+  assert.equal(tok.status, 200);
+  // A readable document still limits the return addresses to the ones it lists.
+  const env2 = base();
+  const listing = { connect: fakeConnect(), metadataFetch: async () => new Response(JSON.stringify({ client_id: id, client_name: 'Claude', redirect_uris: [CB] })) };
+  const bad = await handle(new Request(`${ORIGIN}/authorize?${new URLSearchParams({ ...q, redirect_uri: 'https://evil.example/cb' })}`), env2, listing);
+  assert.equal(bad.status, 400);
+  const good = await handle(new Request(`${ORIGIN}/authorize?${new URLSearchParams(q)}`), env2, listing);
+  assert.equal(good.status, 200);
+});

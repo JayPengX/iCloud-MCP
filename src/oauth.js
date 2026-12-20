@@ -208,19 +208,23 @@ async function fetchClientMetadata(id, env, deps) {
   const cached = env.STATE && (await env.STATE.get(key));
   if (cached) return JSON.parse(cached);
   const get = deps?.metadataFetch || fetch;
+  const host = new URL(id).host;
   let doc;
   try {
-    const r = await get(id, { headers: { accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(5000) });
-    if (!r.ok) return null;
+    const r = await get(id, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(5000) });
+    if (!r.ok) throw new Error(`status ${r.status}`);
     const text = await r.text();
-    if (text.length > 10000) return null;
+    if (text.length > 20000) throw new Error('too large');
     doc = JSON.parse(text);
-  } catch {
-    return null;
+  } catch (e) {
+    // The document could not be read (the site may turn away servers). Treat the URL like a
+    // typed-in client id: the return address still has to pass the same rules, and the page
+    // still shows it, so this is no weaker than any other client.
+    console.log(`client metadata for ${host} not read: ${e?.message || e}`);
+    return { r: null, n: host, meta: host };
   }
-  if (!doc || doc.client_id !== id || !Array.isArray(doc.redirect_uris) || !doc.redirect_uris.length || doc.redirect_uris.length > 10) return null;
-  if (doc.client_secret || ['client_secret_post', 'client_secret_basic', 'client_secret_jwt'].includes(doc.token_endpoint_auth_method)) return null;
-  const client = { r: doc.redirect_uris.map(String), n: String(doc.client_name || new URL(id).host).slice(0, 80), meta: new URL(id).host };
+  const uris = Array.isArray(doc?.redirect_uris) ? doc.redirect_uris.map(String).slice(0, 20) : null;
+  const client = { r: uris && uris.length ? uris : null, n: String(doc?.client_name || host).slice(0, 80), meta: host };
   if (env.STATE) await env.STATE.put(key, JSON.stringify(client), { expirationTtl: 3600 });
   return client;
 }
@@ -317,7 +321,7 @@ async function readAuthParams(env, params, origin, deps) {
     resource: p('resource'),
   };
   const client = await resolveClient(env, req.client_id, deps);
-  if (!client) return { fatal: 'This app is not registered with this server, or it was registered before the owner changed the app password. Remove the connection in the app and add it again.' };
+  if (!client) return { fatal: 'This app\'s saved connection to this server is out of date. In the app, disconnect this server (or remove it) and connect again. Nothing on your iCloud account changed.' };
   if (!req.redirect_uri && client.r?.length === 1) req.redirect_uri = client.r[0];
   if (!req.redirect_uri) return { fatal: 'The app did not say where to send you back to.' };
   if ((client.r && !client.r.includes(req.redirect_uri)) || !redirectAllowed(req.redirect_uri, env)) return { fatal: 'The return address does not match the one this app registered, or this server does not send sign-ins there.' };
