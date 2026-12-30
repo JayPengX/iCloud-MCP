@@ -1,12 +1,25 @@
-# iCloud MCP
+<p align="center">
+  <img src="docs/icon.svg" width="96" height="96" alt="">
+</p>
+
+<h1 align="center">iCloud MCP</h1>
+
+<p align="center">
+  <b>Your iCloud, in the AI app you already use.</b><br>
+  <a href="#set-it-up-about-10-minutes"><b>Set it up in 10 minutes</b></a> · <a href="#繁體中文">繁體中文說明</a>
+</p>
+
+<p align="center">
+  <img alt="MCP" src="https://img.shields.io/badge/MCP-remote_server-000000?logo=modelcontextprotocol&logoColor=fff"> <img alt="Cloudflare" src="https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=fff"> <img alt="JavaScript" src="https://img.shields.io/badge/JavaScript-no_dependencies-F7DF1E?logo=javascript&logoColor=000"> <a href="https://github.com/JayPengX/iCloud-MCP/actions/workflows/test.yml"><img alt="Test" src="https://github.com/JayPengX/iCloud-MCP/actions/workflows/test.yml/badge.svg"></a> <img alt="License" src="https://img.shields.io/badge/License-MIT-blue">
+</p>
 
 A small [MCP](https://modelcontextprotocol.io) server that lets your AI assistant use your **iCloud Mail, Calendars, Reminders and Contacts**. It works with any app that supports remote MCP servers: ChatGPT, Claude, Cursor, VS Code, Gemini CLI and others. You run it on your own free Cloudflare account, so your Apple password never goes to anyone else: it lives as a secret in your Cloudflare account and nowhere else.
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/JayPengX/iCloud-MCP)
+<p align="center">
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/JayPengX/iCloud-MCP"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare"></a>
+</p>
 
-[繁體中文說明](#繁體中文)
-
-## What it can do
+## Features
 
 Everything below works with an Apple **app-specific password**, which is all this server needs.
 
@@ -48,7 +61,7 @@ You need an Apple Account with two-factor authentication (needed for app-specifi
 
 ### 2. Deploy the Worker
 
-**Option A, the button:** press **Deploy to Cloudflare** above. Cloudflare copies this project into your GitHub account, creates the storage it needs and asks you for the two secrets from step 3 right there.
+**Option A, the button:** press **Deploy to Cloudflare** at the top of this page. Cloudflare copies this project into your GitHub account, creates the storage it needs and asks you for the two secrets from step 3 right there.
 
 **Option B, the command line:**
 
@@ -147,21 +160,52 @@ What can't connect: an app that supports neither OAuth nor a custom `Authorizati
 | `SSE` | Durable Object binding | created on deploy | Holds the live event streams of apps that use the older `/sse` transport; nothing is written to disk |
 | `STATE` | KV binding | created on deploy | The random signing secret, wrong-try counters, used sign-in codes, and where iCloud keeps your calendars and contacts |
 
+## Tech stack
+
+| Layer | What |
+| --- | --- |
+| Server | One Cloudflare Worker in plain JavaScript (ES modules); no npm packages at run time |
+| iCloud | IMAP and SMTP over Cloudflare's TCP sockets, CalDAV and CardDAV over `fetch` |
+| Protocol | MCP over Streamable HTTP (2024-11-05 to 2025-11-25), and the older HTTP+SSE at `/sse` |
+| Sign-in | OAuth 2.1 with PKCE; access tokens last 1 hour, refresh tokens 30 days |
+| Storage | One KV namespace for a signing secret, sign-in counters and where iCloud keeps your calendars and contacts; one Durable Object for open SSE streams; no mail, events or contacts |
+| Tests | `node --test` against fake IMAP, SMTP, CalDAV and CardDAV servers, and the official MCP SDK client |
+
 ## How it works
 
-- `src/oauth.js`: OAuth 2.1 as the MCP authorization spec describes it: PKCE (S256), protected-resource metadata (RFC 9728), authorization server metadata (RFC 8414), dynamic client registration (RFC 7591), client ID metadata documents, resource indicators (RFC 8707), the `iss` response parameter (RFC 9207) and rotating refresh tokens. Public clients only; the client id may come in the form or by HTTP Basic auth. Tokens are signed with a key made from a random secret (created on first use and kept in KV, or `TOKEN_SECRET`) plus your app password, so they need no database and all stop working when either changes. Access tokens last 1 hour, refresh tokens 30 days.
-- `src/mcp.js`: the MCP endpoint (Streamable HTTP, JSON responses, no sessions; protocol versions 2024-11-05 to 2025-11-25).
-- `src/sse.js`: the older HTTP+SSE transport at `/sse` and `/messages`. Each open stream lives in a small Durable Object while the app is connected.
-- `src/imap.js`, `src/smtp.js`: small IMAP and SMTP clients over Cloudflare's TCP sockets (`cloudflare:sockets`). Reading uses `EXAMINE` and `BODY.PEEK`, so it never marks mail as read. Sent mail is kept in Sent Messages.
-- `src/dav.js`, `src/calendar.js`, `src/contacts.js`: CalDAV and CardDAV over `fetch`, with iCalendar and vCard reading and writing (`src/ical.js`), time zones through `Intl`, and repeating events expanded.
-- `src/mime.js`: reads message text, HTML and attachments, including Chinese and other non-English mail (UTF-8, Big5 and other character sets).
-- `src/pages.js`: the sign-in page. It uses system fonts, inline CSS and inline images only, so opening it loads nothing from any other site.
-- `scripts/check-config.mjs`: runs before every `wrangler deploy` and `wrangler dev` (and in the tests) and stops if a secret was written into `wrangler.toml` as a plain-text variable.
+```
+your AI app ── /mcp (or /sse) ─► your Worker ── IMAP, SMTP ──────► iCloud Mail
+      │                              │       └─ CalDAV, CardDAV ─► Calendars, Reminders, Contacts
+      └── sign-in page (OAuth) ──────┘
+```
 
-No npm packages are used at run time.
+- **Sign-in:** OAuth 2.1 as the MCP authorization spec describes it: PKCE (S256), protected-resource metadata (RFC 9728), authorization server metadata (RFC 8414), dynamic client registration (RFC 7591), client ID metadata documents, resource indicators (RFC 8707), the `iss` response parameter (RFC 9207) and rotating refresh tokens. Public clients only; the client id may come in the form or by HTTP Basic auth. Tokens are signed with a key made from a random secret (created on first use and kept in KV, or `TOKEN_SECRET`) plus your app password, so they need no database and all stop working when either changes. Access tokens last 1 hour, refresh tokens 30 days.
+- **Mail:** reading uses `EXAMINE` and `BODY.PEEK`, so it never marks mail as read. Sent mail is kept in Sent Messages. Text in UTF-8, Big5 and other character sets is read correctly.
+- **Calendars:** time zones go through `Intl`, and repeating events are expanded.
+- **The sign-in page** uses system fonts, inline CSS and inline images only, so opening it loads nothing from any other site.
+
+## Project structure
+
+```
+src/
+├── index.js, app.js                    the Worker and its routes
+├── oauth.js, pages.js                  sign-in, tokens, the sign-in page
+├── mcp.js, sse.js, tools.js            the MCP endpoint, the older transport, every tool
+├── imap.js, smtp.js, mail.js, mime.js  mail: reading, sending, message text and attachments
+├── dav.js, calendar.js, contacts.js    CalDAV and CardDAV
+└── ical.js, xml.js, util.js            iCalendar and vCard, XML, helpers
+scripts/check-config.mjs                stops a deploy if a secret is in wrangler.toml as plain text
+test/                                   node --test, with fake mail and calendar servers
+wrangler.toml                           the Worker's settings
+```
+
+## Development
+
+Requirements: Node.js 20 or newer.
 
 ```sh
-npm test        # runs the tests against fake IMAP, SMTP, CalDAV and CardDAV servers
+npm install
+npm test        # against fake IMAP, SMTP, CalDAV and CardDAV servers
 npm run dev     # runs it locally; put test secrets in .dev.vars (see .dev.vars.example)
 ```
 
@@ -177,7 +221,7 @@ npm run dev     # runs it locally; put test secrets in .dev.vars (see .dev.vars.
 
 ## License
 
-MIT
+[MIT](LICENSE)
 
 ---
 
